@@ -1,3 +1,4 @@
+[![Secret scan](https://github.com/BitwiseThought-net/agentic-shell/actions/workflows/secret-scan.yml/badge.svg)](https://github.com/BitwiseThought-net/agentic-shell/actions/workflows/secret-scan.yml)
 [![Tests](https://github.com/BitwiseThought-net/agentic-shell/actions/workflows/tests-python.yml/badge.svg)](https://github.com/BitwiseThought-net/agentic-shell/actions/workflows/tests-python.yml)
 [![Coverage](https://raw.githubusercontent.com/BitwiseThought-net/agentic-shell/main/badges/coverage-badge.svg)](https://github.com/BitwiseThought-net/agentic-shell/actions/workflows/tests-python.yml)
 [![Tests Passing](https://raw.githubusercontent.com/BitwiseThought-net/agentic-shell/main/badges/tests-badge.svg)](https://github.com/BitwiseThought-net/agentic-shell/actions/workflows/tests-python.yml)
