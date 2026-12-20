@@ -39,7 +39,7 @@ class TestDisplayHelp:
     def test_includes_core_command_reference(self, capsys):
         help_manager.display_help()
         out = capsys.readouterr().out
-        for expected in ["help", "cd", "exit / quit", "shell:reload", "shell:addtool"]:
+        for expected in ["help", "cd", "exit / quit", "shell:reload", "shell:addtool", "shell:prompt"]:
             assert expected in out
 
     def test_includes_native_fallthrough_section(self, capsys):
