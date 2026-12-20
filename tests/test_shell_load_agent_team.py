@@ -133,3 +133,31 @@ class TestLoadAgentTeam:
         assert "Test Team" in out
         assert "Registered agent: @git_guru" in out
         assert "Registered agent: @sys_admin" in out
+
+
+class TestLoadAgentTeamRobustness:
+    def test_bad_entry_keeps_previous_team_intact(self, isolated_cwd, make_agent):
+        shell.AI_AGENTS["old"] = make_agent(name="old")
+        config = {"agents": [
+            {"name": "good", "working_directory": "./ws_good"},
+            {"role": "no name here"},
+        ]}
+        path = isolated_cwd / "agents.json"
+        path.write_text(json.dumps(config))
+
+        shell.load_agent_team(str(path))
+
+        assert list(shell.AI_AGENTS) == ["old"]
+
+    def test_relative_workspace_resolves_against_config_folder_not_cwd(self, isolated_cwd, tmp_path_factory, monkeypatch):
+        config_dir = isolated_cwd / "project"
+        config_dir.mkdir()
+        (config_dir / "agents.json").write_text(json.dumps(
+            {"agents": [{"name": "a", "working_directory": "./ws"}]}))
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        monkeypatch.chdir(elsewhere)
+
+        shell.load_agent_team(str(config_dir / "agents.json"))
+
+        assert shell.AI_AGENTS["a"].workspace_path == str(config_dir / "ws")
+        assert not (elsewhere / "ws").exists()

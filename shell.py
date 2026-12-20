@@ -7,6 +7,9 @@ import importlib
 import urllib.request
 import urllib.error
 import os
+import re
+import shlex
+import datetime
 
 # Import the external colorized help extension
 import help_manager
@@ -42,63 +45,283 @@ def load_env_config(env_path=".env"):
     except Exception as e:
         print(f"⚠️ Error reading environmental configuration file: {e}")
 
+# Launchers/shells that can run arbitrary nested commands. They defeat per-argument
+# path checks, so the "all" wildcard does NOT cover them: they must be listed
+# explicitly in an agent's allowed_tools to be usable.
+LAUNCHER_BINARIES = frozenset({
+    "sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox",
+    "env", "sudo", "su", "doas", "xargs", "nohup", "exec", "eval", "chroot",
+    "setsid", "timeout", "nice", "watch", "script",
+})
+
+DEFAULT_OLLAMA_TIMEOUT = 120.0
+
+# Agent memory (see README "Agent Memory & Self-Updating Prompts").
+DEFAULT_MEMORY_DIR = "memory"
+MAX_REFINEMENT_CHARS = 1500   # cap on an agent's self-written prompt refinements
+RECENT_ACTIONS_IN_CONTEXT = 5  # how many past log lines an agent is reminded of
+
+SELF_UPDATE_NOTICE = (
+    "\n\nYou may improve how you work over time. To store a short, durable refinement of "
+    "your working instructions, reply ONLY with JSON like "
+    '{"update_prompt": "<up to %d characters>"}. The text REPLACES your previous refinements '
+    "and is shown to you below your original instructions on every future request. It can never "
+    "override your original rules, remove any functionality, or change what you are permitted to run."
+) % MAX_REFINEMENT_CHARS
+
+
+def _safe_filename(name):
+    """Agent names come from JSON; never let one steer a file path."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]", "_", str(name)).lstrip(".")
+    return cleaned or "agent"
+
+
+def _one_line(text, limit):
+    """Collapses whitespace, neutralizes backticks, and truncates for single-line log entries."""
+    flat = re.sub(r"\s+", " ", str(text)).replace("`", "'").strip()
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _tokenize_command(command_string):
+    """
+    Splits a command into an argv list (POSIX quoting rules) and reports
+    whether it contains shell control syntax. Returns (argv, has_operators).
+    Raises ValueError on unbalanced quotes.
+    """
+    lexer = shlex.shlex(command_string, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""  # '#' is an ordinary character (e.g. `git commit -m '#12'`)
+    argv = list(lexer)
+    has_operators = any(
+        all(ch in "();<>|&" for ch in tok) or "`" in tok or "$(" in tok
+        for tok in argv
+    )
+    return argv, has_operators
+
+
 class AgenticAI:
-    def __init__(self, name, role, system_prompt, tools, working_directory):
+    def __init__(self, name, role, system_prompt, tools, working_directory, base_dir=None,
+                 memory_dir=None, log_to_memory=False, self_update_prompt=False):
         self.name = name
         self.role = role
         self.system_prompt = system_prompt
         self.tools = tools  # Specific commands or ["all"]
 
-        # Resolve and create the agent's unique sandbox directory path
+        # Resolve and create the agent's unique sandbox directory path.
+        # Relative paths resolve against base_dir (the config file's folder)
+        # when given, otherwise against the current working directory.
         self.raw_workspace = working_directory or "./workspace/default"
-        self.workspace_path = os.path.abspath(self.raw_workspace)
+        if base_dir:
+            self.workspace_path = os.path.abspath(os.path.join(base_dir, self.raw_workspace))
+        else:
+            self.workspace_path = os.path.abspath(self.raw_workspace)
         os.makedirs(self.workspace_path, exist_ok=True)
 
         host = ENV_CONFIG.get("OLLAMA_HOST", "localhost")
         port = ENV_CONFIG.get("OLLAMA_PORT", "11434")
         self.ollama_url = f"http://{host}:{port}/api/generate"
         self.model = ENV_CONFIG.get("OLLAMA_MODEL", "llama3")
+        try:
+            self.timeout = float(ENV_CONFIG.get("OLLAMA_TIMEOUT", DEFAULT_OLLAMA_TIMEOUT))
+        except (TypeError, ValueError):
+            self.timeout = DEFAULT_OLLAMA_TIMEOUT
 
-    def execute_system_tool(self, command_string):
-        """Validates permissions, sanitizes file paths, and executes tools inside a specific sandbox path."""
+        # Optional persistent memory: an action log and/or self-written prompt refinements.
+        # Both are opt-in per agent and need a memory_dir.
+        self.memory_dir = os.path.abspath(memory_dir) if memory_dir else None
+        self.log_enabled = bool(log_to_memory and self.memory_dir)
+        self.self_update = bool(self_update_prompt and self.memory_dir)
+        self.refinements = self._load_refinements() if self.self_update else ""
+        self._current_request = ""
+
+    # ------------------------------------------------------------------ memory
+    @property
+    def log_path(self):
+        return os.path.join(self.memory_dir, "agent_log", f"{_safe_filename(self.name)}.md")
+
+    @property
+    def prompt_path(self):
+        return os.path.join(self.memory_dir, "agent_prompts", f"{_safe_filename(self.name)}.json")
+
+    def _log(self, line):
+        """Appends one line to this agent's action log. Never raises."""
+        if not self.log_enabled:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+            is_new = not os.path.exists(self.log_path)
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                if is_new:
+                    f.write(f"# Action log for @{self.name}\n\n"
+                            "Append-only, written by shell.py. Command output is deliberately NOT recorded.\n\n")
+                f.write(line + "\n")
+        except OSError as e:
+            print(f"⚠️ Could not write memory log for @{self.name}: {e}")
+
+    def recent_actions(self, count=RECENT_ACTIONS_IN_CONTEXT):
+        """Returns the last `count` log entries (oldest first), or [] if none."""
+        if not self.log_enabled:
+            return []
+        try:
+            with open(self.log_path, "r", encoding="utf-8") as f:
+                entries = [ln.rstrip("\n") for ln in f if ln.startswith("- ")]
+        except OSError:
+            return []
+        return entries[-count:]
+
+    def _read_prompt_file(self):
+        try:
+            with open(self.prompt_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _load_refinements(self):
+        text = self._read_prompt_file().get("refinements", "")
+        return text if isinstance(text, str) else ""
+
+    def _save_refinements(self, text, action):
+        """Persists the current refinements plus an append-only version history."""
+        data = self._read_prompt_file()
+        history = data.get("history", [])
+        if not isinstance(history, list):
+            history = []
+        history.append({"ts": _now(), "action": action, "text": text})
+        os.makedirs(os.path.dirname(self.prompt_path), exist_ok=True)
+        with open(self.prompt_path, "w", encoding="utf-8") as f:
+            json.dump({"refinements": text, "history": history}, f, indent=2, ensure_ascii=False)
+
+    def apply_prompt_update(self, new_text):
+        """Validates and stores a refinement the agent wrote for itself. Returns a status message."""
+        if not self.self_update:
+            return f"❌ Prompt Update Rejected: @{self.name} is not allowed to update its own prompt."
+        text = new_text.strip()
+        if not text:
+            return "❌ Prompt Update Rejected: refinement was empty."
+        if len(text) > MAX_REFINEMENT_CHARS:
+            return (f"❌ Prompt Update Rejected: refinement is {len(text)} characters "
+                    f"(limit {MAX_REFINEMENT_CHARS}).")
+        if text == self.refinements:
+            return "ℹ️ Prompt unchanged: that refinement is already in place."
+        try:
+            self._save_refinements(text, "update")
+        except OSError as e:
+            return f"❌ Prompt Update Failed: could not save refinement ({e})."
+        self.refinements = text
+        self._log(f"- {_now()} | prompt_update | {len(text)} chars | "
+                  f"request: \"{_one_line(self._current_request, 120)}\"")
+        return f"✅ Prompt refinement saved for @{self.name} ({len(text)} characters)."
+
+    def reset_prompt_refinements(self):
+        """Clears the agent's refinements (history is kept). Returns a status message."""
+        if not self.self_update:
+            return f"ℹ️ @{self.name} does not have self_update_prompt enabled."
+        try:
+            self._save_refinements("", "reset")
+        except OSError as e:
+            return f"❌ Prompt Reset Failed: {e}"
+        self.refinements = ""
+        self._log(f"- {_now()} | prompt_reset | refinements cleared by user")
+        return f"✅ Cleared prompt refinements for @{self.name}."
+
+    def describe_prompt(self):
+        """Human-readable view of the agent's refinements and how many versions exist."""
+        if not self.self_update:
+            return f"ℹ️ @{self.name} does not have self_update_prompt enabled."
+        versions = len(self._read_prompt_file().get("history", []))
+        shown = self.refinements if self.refinements else "(none)"
+        return (f"Refinements for @{self.name} ({versions} saved version(s); file: {self.prompt_path}):\n{shown}")
+
+    def _escapes_workspace(self, token):
+        """True if `token`, interpreted as a path, resolves outside the sandbox (symlinks followed)."""
+        if token.startswith("~"):
+            return True
+        root = os.path.realpath(self.workspace_path)
+        candidate = os.path.realpath(os.path.join(root, token))
+        return not (candidate == root or candidate.startswith(root + os.sep))
+
+    def _argument_violates_sandbox(self, arg):
+        """Checks one argv element, including values embedded in options (--opt=VAL, -oVAL)."""
+        if arg.startswith("-"):
+            if "=" in arg:
+                return self._escapes_workspace(arg.split("=", 1)[1])
+            if not arg.startswith("--") and len(arg) > 2:
+                return self._escapes_workspace(arg[2:])
+            return False
+        return self._escapes_workspace(arg)
+
+    def _run_tool(self, command_string):
+        """
+        Returns (output, status). Validates permissions, sanitizes file paths, and executes ONE tool inside the
+        agent's sandbox path. The command is parsed into an argument vector and run
+        without a shell, so chaining, pipes, redirection and substitution are refused
+        rather than interpreted.
+        """
         if not command_string.strip():
-            return "Error: Empty command provided."
+            return "Error: Empty command provided.", "empty"
+
+        try:
+            argv, has_operators = _tokenize_command(command_string)
+        except ValueError as e:
+            return f"❌ Syntax Error: could not parse command ({e}).", "syntax_error"
 
         # 1. Base Binary Permission Check
-        base_binary = command_string.split()[0] if command_string.split() else ""
-        has_permission = "all" in self.tools or base_binary in self.tools
+        base_binary = argv[0]
+        if "/" in base_binary:
+            return f"❌ Path Violation Blocked: @{self.name} must invoke tools by bare name, not path ('{base_binary}').", "path_blocked"
+
+        if base_binary in self.tools:
+            has_permission = True
+        else:
+            has_permission = "all" in self.tools and base_binary not in LAUNCHER_BINARIES
 
         if not has_permission:
-            return f"❌ Permission Denied: @{self.name} is not authorized to run '{base_binary}'."
+            return f"❌ Permission Denied: @{self.name} is not authorized to run '{base_binary}'.", "permission_denied"
 
         if not shutil.which(base_binary):
-            return f"❌ System Error: Command binary '{base_binary}' not found on this system."
+            return f"❌ System Error: Command binary '{base_binary}' not found on this system.", "not_found"
 
-        # 2. Strict Workspace Isolation & Path Traversal Check
-        # Block attempts to explicitly jump directories via ".." or absolute root flags "/"
-        normalized_cmd = command_string.lower()
-        if ".." in normalized_cmd or ( "/" in normalized_cmd and not normalized_cmd.startswith(self.workspace_path.lower()) ):
-            # Basic validation: block the execution if it looks like it is trying to break out
-            if any(forbidden in command_string for forbidden in [" /etc", " /var", " /usr", " /home", " /root", " ~"]):
-                return f"❌ Path Violation Blocked: @{self.name} attempted an operation outside its sandbox path."
+        # 2. No shell syntax: one command at a time.
+        if has_operators:
+            return (f"❌ Shell Operator Blocked: @{self.name} may run a single command only "
+                    f"(no chaining, pipes, redirection or substitution).", "operator_blocked")
+
+        # 3. Strict Workspace Isolation: every argument must resolve inside the sandbox.
+        if any(self._argument_violates_sandbox(arg) for arg in argv[1:]):
+            return f"❌ Path Violation Blocked: @{self.name} attempted an operation outside its sandbox path.", "path_blocked"
 
         print(f"⚡ [\033[1;33mTool Executed\033[0m] @{self.name} executing inside {self.raw_workspace}: `{command_string}`")
 
         try:
-            # 3. Force execution to take place *inside* the agent's defined directory
+            # 4. Execute directly (no shell), inside the agent's defined directory
             result = subprocess.run(
-                ["/bin/bash", "-c", command_string],
-                cwd=self.workspace_path,  # Forces execution context directory
+                argv,
+                cwd=self.workspace_path,
                 capture_output=True,
                 text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=30
             )
             output = result.stdout if result.returncode == 0 else result.stderr
-            return output if output.strip() else f"Command completed with exit code {result.returncode}."
+            status = "ok" if result.returncode == 0 else f"exit_{result.returncode}"
+            return (output if output.strip() else f"Command completed with exit code {result.returncode}."), status
         except subprocess.TimeoutExpired:
-            return "❌ Execution Error: Command timed out after 30 seconds."
+            return "❌ Execution Error: Command timed out after 30 seconds.", "timeout"
         except Exception as e:
-            return f"❌ Execution Error: {str(e)}"
+            return f"❌ Execution Error: {str(e)}", "error"
+
+    def execute_system_tool(self, command_string):
+        """Runs one sandboxed command (see _run_tool) and records the action in the agent's memory log."""
+        output, status = self._run_tool(command_string)
+        request = f' | request: "{_one_line(self._current_request, 120)}"' if self._current_request else ""
+        self._log(f"- {_now()} | tool | `{_one_line(command_string, 200)}` | {status} | "
+                  f"{len(output)} chars{request}")
+        return output
 
     def query_ollama(self, system_prompt, prompt):
         """Sends a POST request to the local Ollama instance configured in the environment."""
@@ -116,24 +339,44 @@ class AgenticAI:
                 data=data, 
                 headers={"Content-Type": "application/json"}
             )
-            with urllib.request.urlopen(req) as response:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
                 res_body = json.loads(response.read().decode("utf-8"))
                 return res_body.get("response", "").strip()
+        except TimeoutError:
+            return f"ERROR_TIMEOUT: Ollama at {self.ollama_url} did not answer within {self.timeout:g}s."
         except urllib.error.URLError as e:
             return f"ERROR_CONNECTION_FAILED: Could not reach Ollama at {self.ollama_url}. Is it running? ({e})"
         except Exception as e:
             return f"ERROR_PARSING: {str(e)}"
 
+    def _build_system_prompt(self):
+        """Original prompt + learned refinements + self-update notice + recent actions + workspace boundary."""
+        prompt = self.system_prompt or ""
+        if self.refinements:
+            prompt += ("\n\nLearned refinements you wrote earlier (they never override the rules above):\n"
+                       + self.refinements)
+        if self.self_update:
+            prompt += SELF_UPDATE_NOTICE
+        recent = self.recent_actions()
+        if recent:
+            prompt += "\n\nYour most recent logged actions (oldest first; outputs not shown):\n" + "\n".join(recent)
+        # Append target workspace location to system instructions dynamically so the AI is aware of its limits
+        return prompt + f"\n\nYour isolated workspace path is explicitly locked to: {self.workspace_path}. You cannot modify anything outside of it."
+
     def activate(self, user_query):
         """Passes context to Ollama, parses tool directives, or prints text responses."""
         print(f"\n🤖 [\033[1;32m@{self.name}\033[0m] thinking (Using Model: {self.model})...")
 
-        # Append target workspace location to system instructions dynamically so the AI is aware of its limits
-        contextual_system_prompt = self.system_prompt + f" Your isolated workspace path is explicitly locked to: {self.workspace_path}. You cannot modify anything outside of it."
+        self._current_request = user_query
+        try:
+            self._activate(user_query)
+        finally:
+            self._current_request = ""
 
-        ai_response = self.query_ollama(contextual_system_prompt, user_query)
+    def _activate(self, user_query):
+        ai_response = self.query_ollama(self._build_system_prompt(), user_query)
 
-        if "ERROR_CONNECTION_FAILED" in ai_response:
+        if "ERROR_CONNECTION_FAILED" in ai_response or ai_response.startswith("ERROR_TIMEOUT"):
             print(f"❌ {ai_response}\n")
             return
 
@@ -141,11 +384,18 @@ class AgenticAI:
             clean_json = ai_response.replace("```json", "").replace("```", "").strip()
             parsed_command = json.loads(clean_json)
 
-            if "execute" in parsed_command:
-                command_to_run = parsed_command["execute"]
-                tool_output = self.execute_system_tool(command_to_run)
-                print(f"📦 [\033[1;34mSystem Result\033[0m]:\n{tool_output}\n")
-                return
+            if isinstance(parsed_command, dict):
+                handled = False
+                refinement = parsed_command.get("update_prompt")
+                if self.self_update and isinstance(refinement, str):
+                    print(f"🧠 [\033[1;35mPrompt Update\033[0m] {self.apply_prompt_update(refinement)}\n")
+                    handled = True
+                if isinstance(parsed_command.get("execute"), str):
+                    tool_output = self.execute_system_tool(parsed_command["execute"])
+                    print(f"📦 [\033[1;34mSystem Result\033[0m]:\n{tool_output}\n")
+                    handled = True
+                if handled:
+                    return
         except json.JSONDecodeError:
             pass
 
@@ -156,32 +406,50 @@ class AgenticAI:
 AI_AGENTS = {}
 
 def load_agent_team(config_path="agents.json"):
-    """Reads JSON configuration file and dynamically updates the AI_AGENTS runtime."""
-    global AI_AGENTS
+    """Reads JSON configuration file and dynamically updates the AI_AGENTS runtime.
+
+    The new team replaces the old one only if the whole file loads successfully,
+    so a bad entry never leaves a half-loaded team. Relative agent workspaces are
+    resolved against the config file's folder, not the shell's current directory.
+    """
     try:
         with open(config_path, "r") as f:
             config = json.load(f)
 
         print(f"📦 Initializing Agent Team: {config.get('team_name', 'Unnamed Team')}")
-        AI_AGENTS.clear()
+        base_dir = os.path.dirname(os.path.abspath(config_path))
+        memory_dir = os.path.abspath(os.path.join(base_dir, ENV_CONFIG.get("AGENT_MEMORY_DIR", DEFAULT_MEMORY_DIR)))
+        new_agents = {}
 
         for agent_data in config.get("agents", []):
             name = agent_data["name"].lower()
-            AI_AGENTS[name] = AgenticAI(
+            new_agents[name] = AgenticAI(
                 name=name,
                 role=agent_data.get("role"),
                 system_prompt=agent_data.get("system_prompt"),
                 tools=agent_data.get("allowed_tools", []),
-                working_directory=agent_data.get("working_directory")
+                working_directory=agent_data.get("working_directory"),
+                base_dir=base_dir,
+                memory_dir=memory_dir,
+                log_to_memory=bool(agent_data.get("log_to_memory", False)),
+                self_update_prompt=bool(agent_data.get("self_update_prompt", False)),
             )
-            print(f"  └─ Registered agent: @{name} (Workspace: {AI_AGENTS[name].raw_workspace})")
+            print(f"  └─ Registered agent: @{name} (Workspace: {new_agents[name].raw_workspace})")
+
+        AI_AGENTS.clear()
+        AI_AGENTS.update(new_agents)
         print("Initialization complete. Use @<agent_name> <message> to summon them.\n")
     except Exception as e:
         print(f"⚠️ Warning: Failed to load agent configuration ({e}). Running without AI.\n")
 
 def main():
-    load_env_config(".env")
-    load_agent_team("agents.json")
+    # Anchor config files to the startup directory so `cd` never breaks shell:reload.
+    startup_dir = os.getcwd()
+    env_path = os.path.join(startup_dir, ".env")
+    agents_path = os.path.join(startup_dir, "agents.json")
+
+    load_env_config(env_path)
+    load_agent_team(agents_path)
 
     while True:
         try:
@@ -203,17 +471,19 @@ def main():
 
             if cmd == "cd":
                 try:
-                    destination = " ".join(args) if args else "."
-                    shutil.os.chdir(destination)
+                    destination = user_input[len("cd"):].strip() or "."
+                    if len(destination) >= 2 and destination[0] == destination[-1] and destination[0] in "\"'":
+                        destination = destination[1:-1]
+                    os.chdir(os.path.expanduser(destination))
                 except Exception as e:
                     print(f"cd: {e}", file=sys.stderr)
                 continue
 
             if cmd == "shell:reload":
                 print("🔄 Hot-reloading system configuration environment variables...")
-                load_env_config(".env")
+                load_env_config(env_path)
                 print("🔄 Reloading agent configurations from disk...")
-                load_agent_team("agents.json")
+                load_agent_team(agents_path)
                 print("🔄 Hot-reloading help_manager module components...")
                 importlib.reload(help_manager)
                 print("✨ Core systems completely synchronized.\n")
@@ -236,10 +506,26 @@ def main():
                     print(f"❌ Agent @{target_agent} not found.")
                 continue
 
+            if cmd == "shell:prompt":
+                if not args:
+                    print("Usage: shell:prompt <agent_name> [show|reset]")
+                    continue
+                target_agent = args[0].lower().replace("@", "")
+                action = args[1].lower() if len(args) > 1 else "show"
+                if target_agent not in AI_AGENTS:
+                    print(f"❌ Agent @{target_agent} not found.")
+                elif action == "show":
+                    print(AI_AGENTS[target_agent].describe_prompt())
+                elif action == "reset":
+                    print(AI_AGENTS[target_agent].reset_prompt_refinements())
+                else:
+                    print("Usage: shell:prompt <agent_name> [show|reset]")
+                continue
+
             if cmd.startswith("@"):
                 agent_name = cmd[1:].lower()
                 if agent_name in AI_AGENTS:
-                    AI_AGENTS[agent_name].activate(" ".join(args))
+                    AI_AGENTS[agent_name].activate(user_input.split(None, 1)[1] if args else "")
                 else:
                     print(f"❌ Agent @{agent_name} not found.")
                 continue
@@ -255,3 +541,6 @@ def main():
             print("\nExiting custom shell.")
             break
 
+
+if __name__ == "__main__":
+    main()

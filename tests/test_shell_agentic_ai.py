@@ -200,7 +200,7 @@ class TestQueryOllama:
     def test_returns_stripped_response_text(self, make_agent, monkeypatch):
         agent = make_agent()
 
-        def fake_urlopen(req):
+        def fake_urlopen(req, timeout=None):
             return _FakeUrlopenResponse(b'{"response": "  hello there  "}')
 
         monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
@@ -210,7 +210,7 @@ class TestQueryOllama:
     def test_missing_response_key_returns_empty_string(self, make_agent, monkeypatch):
         agent = make_agent()
 
-        def fake_urlopen(req):
+        def fake_urlopen(req, timeout=None):
             return _FakeUrlopenResponse(b'{}')
 
         monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
@@ -220,7 +220,7 @@ class TestQueryOllama:
     def test_url_error_reports_connection_failure(self, make_agent, monkeypatch):
         agent = make_agent()
 
-        def fake_urlopen(req):
+        def fake_urlopen(req, timeout=None):
             raise urllib.error.URLError("connection refused")
 
         monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
@@ -231,7 +231,7 @@ class TestQueryOllama:
     def test_malformed_json_response_reports_parsing_error(self, make_agent, monkeypatch):
         agent = make_agent()
 
-        def fake_urlopen(req):
+        def fake_urlopen(req, timeout=None):
             return _FakeUrlopenResponse(b"not valid json")
 
         monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
@@ -242,7 +242,7 @@ class TestQueryOllama:
         agent = make_agent()
         captured = {}
 
-        def fake_urlopen(req):
+        def fake_urlopen(req, timeout=None):
             captured["data"] = req.data
             captured["url"] = req.full_url
             return _FakeUrlopenResponse(b'{"response": "ok"}')
@@ -325,3 +325,151 @@ class TestActivate:
         agent.activate("hello")
         assert "Base prompt." in captured["system_prompt"]
         assert agent.workspace_path in captured["system_prompt"]
+
+
+class TestSandboxEscapes:
+    """Regression tests for the escapes reproduced in memory/security_findings.md."""
+
+    @pytest.fixture
+    def secret_agent(self, make_agent, tmp_path):
+        (tmp_path / "secret.txt").write_text("TOP-SECRET")
+        agent = make_agent(tools=["cat", "ls", "echo", "git"])
+        assert os.path.dirname(agent.workspace_path) == str(tmp_path)
+        return agent
+
+    def test_f1_relative_dotdot_alone_is_blocked(self, secret_agent):
+        result = secret_agent.execute_system_tool("cat ../secret.txt")
+        assert "Path Violation Blocked" in result
+        assert "TOP-SECRET" not in result
+
+    def test_f2_command_chaining_is_refused(self, secret_agent):
+        result = secret_agent.execute_system_tool("ls && cat ../secret.txt")
+        assert "Shell Operator Blocked" in result
+        assert "TOP-SECRET" not in result
+
+    @pytest.mark.parametrize("cmd", [
+        "ls ; cat ../secret.txt", "ls | cat", "ls > out.txt", "cat < ../secret.txt", "ls &",
+    ])
+    def test_other_shell_operators_are_refused(self, secret_agent, cmd):
+        assert "Shell Operator Blocked" in secret_agent.execute_system_tool(cmd)
+
+    def test_f3_command_substitution_is_refused(self, secret_agent):
+        result = secret_agent.execute_system_tool("cat $(echo ../secret.txt)")
+        assert "Shell Operator Blocked" in result
+        assert "TOP-SECRET" not in result
+
+    def test_backtick_substitution_is_refused(self, secret_agent):
+        assert "Shell Operator Blocked" in secret_agent.execute_system_tool("cat `echo x`")
+
+    def test_symlink_pointing_outside_is_blocked(self, secret_agent, tmp_path):
+        os.symlink(tmp_path / "secret.txt", os.path.join(secret_agent.workspace_path, "link"))
+        result = secret_agent.execute_system_tool("cat link")
+        assert "Path Violation Blocked" in result
+        assert "TOP-SECRET" not in result
+
+    @pytest.mark.parametrize("cmd", [
+        "git -C .. status", "git -C.. status", "git --git-dir=../x status", "ls -I../x", "cat /etc/hostname",
+        "ls /", "ls ..", "cat ~", "cat ~/x",
+    ])
+    def test_escape_via_options_and_absolute_paths_is_blocked(self, secret_agent, cmd):
+        assert "Path Violation Blocked" in secret_agent.execute_system_tool(cmd)
+
+    def test_path_with_dotdot_that_stays_inside_is_allowed(self, secret_agent):
+        os.makedirs(os.path.join(secret_agent.workspace_path, "a"))
+        result = secret_agent.execute_system_tool("ls a/..")
+        assert "Path Violation Blocked" not in result
+
+    def test_binary_invoked_by_path_is_rejected(self, make_agent):
+        agent = make_agent(tools=["all"])
+        assert "Path Violation Blocked" in agent.execute_system_tool("/bin/echo hi")
+        assert "Path Violation Blocked" in agent.execute_system_tool("./script.sh")
+
+    def test_all_does_not_cover_shell_launchers(self, make_agent):
+        agent = make_agent(name="dev", tools=["all"])
+        for launcher in ("bash -c id", "sh -c id", "env id", "sudo id", "xargs echo"):
+            result = agent.execute_system_tool(launcher)
+            assert "Permission Denied" in result, launcher
+
+    def test_launcher_can_be_granted_explicitly(self, make_agent):
+        agent = make_agent(tools=["env"])
+        result = agent.execute_system_tool("env true")
+        assert "Permission Denied" not in result
+
+    def test_quoted_metacharacters_are_plain_arguments(self, make_agent):
+        agent = make_agent(tools=["echo"])
+        result = agent.execute_system_tool('echo "a | b; c && d"')
+        assert result.strip() == "a | b; c && d"
+
+    def test_no_shell_expansion_happens(self, make_agent, monkeypatch):
+        monkeypatch.setenv("SOME_SECRET_VAR", "leaked")
+        agent = make_agent(tools=["echo"])
+        assert agent.execute_system_tool("echo $SOME_SECRET_VAR").strip() == "$SOME_SECRET_VAR"
+
+    def test_unbalanced_quote_reports_syntax_error(self, make_agent):
+        agent = make_agent(tools=["all"])
+        assert "Syntax Error" in agent.execute_system_tool('echo "unterminated')
+
+    def test_empty_quoted_binary_name_is_not_found(self, make_agent):
+        agent = make_agent(tools=["all"])
+        assert "System Error" in agent.execute_system_tool('""')
+
+    def test_hash_is_not_treated_as_a_comment(self, make_agent):
+        agent = make_agent(tools=["echo"])
+        assert agent.execute_system_tool("echo issue #12").strip() == "issue #12"
+
+    def test_command_runs_without_stdin(self, make_agent):
+        # `cat` with no args would block on stdin forever if it were inherited.
+        agent = make_agent(tools=["cat"])
+        assert agent.execute_system_tool("cat") == "Command completed with exit code 0."
+
+
+class TestOllamaTimeout:
+    def test_default_timeout_is_applied(self, make_agent, monkeypatch):
+        agent = make_agent()
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["timeout"] = timeout
+            return _FakeUrlopenResponse(b'{"response": "ok"}')
+
+        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
+        agent.query_ollama("s", "p")
+        assert seen["timeout"] == shell.DEFAULT_OLLAMA_TIMEOUT
+
+    def test_timeout_configurable_via_env(self, make_agent, monkeypatch):
+        shell.ENV_CONFIG["OLLAMA_TIMEOUT"] = "7.5"
+        agent = make_agent()
+        assert agent.timeout == 7.5
+
+    def test_invalid_timeout_falls_back_to_default(self, make_agent):
+        shell.ENV_CONFIG["OLLAMA_TIMEOUT"] = "soon"
+        assert make_agent().timeout == shell.DEFAULT_OLLAMA_TIMEOUT
+
+    def test_read_timeout_reports_error_timeout(self, make_agent, monkeypatch):
+        agent = make_agent()
+
+        def fake_urlopen(req, timeout=None):
+            raise TimeoutError("timed out")
+
+        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
+        result = agent.query_ollama("s", "p")
+        assert result.startswith("ERROR_TIMEOUT")
+
+    def test_activate_reports_timeout_without_raising(self, make_agent, monkeypatch, capsys):
+        agent = make_agent()
+        monkeypatch.setattr(agent, "query_ollama", lambda s, p: "ERROR_TIMEOUT: slow")
+        agent.activate("hello")
+        assert "ERROR_TIMEOUT" in capsys.readouterr().out
+
+
+class TestActivateOddJson:
+    @pytest.mark.parametrize("reply", ['["execute", "ls"]', "42", '"just a string"', "null",
+                                       '{"execute": 5}', '{"execute": null}'])
+    def test_non_command_json_is_printed_as_text_not_executed(self, make_agent, monkeypatch, capsys, reply):
+        agent = make_agent(tools=["all"])
+        monkeypatch.setattr(agent, "query_ollama", lambda s, p: reply)
+        calls = []
+        monkeypatch.setattr(agent, "execute_system_tool", lambda c: calls.append(c))
+        agent.activate("hi")
+        assert calls == []
+        assert "Response" in capsys.readouterr().out

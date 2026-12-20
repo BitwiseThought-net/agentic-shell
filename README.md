@@ -59,6 +59,10 @@ Create a secure `.env` file to handle connections separate from file execution l
 OLLAMA_HOST=localhost
 OLLAMA_PORT=11434
 OLLAMA_MODEL=llama3
+# Optional: seconds to wait for Ollama before giving up (default 120)
+# OLLAMA_TIMEOUT=120
+# Optional: where agent logs / prompt refinements live (relative to agents.json, default "memory")
+# AGENT_MEMORY_DIR=memory
 ```
 
 ### 4. Agent Team Definitions (`agents.json`)
@@ -84,6 +88,13 @@ Configure your agent permissions and working sandboxes. The shell will automatic
   ]
 }
 ```
+
+Optional per-agent switches (both default to `false`):
+
+| Key | Effect |
+| :--- | :--- |
+| `log_to_memory` | The shell appends one line per tool run to `memory/agent_log/<agent>.md` and reminds the agent of its last few actions on each request. |
+| `self_update_prompt` | The agent may store its own prompt refinements (see **Agent Memory & Self-Updating Prompts** below). |
 
 ---
 
@@ -117,14 +128,40 @@ The shell implements custom commands to allow you to configure system interactio
 | `help` | Renders a color-coded, dynamic breakdown of active capabilities and agents. | `help` |
 | `shell:reload` | Hot-reloads memory pointers, refreshes help systems, and updates `.env`/`agents.json` configurations without session loss. | `shell:reload` |
 | `shell:addtool` | Inject an execution permission string dynamically into a running agent session. | `shell:addtool @git_guru docker` |
+| `shell:prompt` | Show or clear an agent's self-written prompt refinements (agents with `self_update_prompt` only). | `shell:prompt @dev show` / `shell:prompt @dev reset` |
 | `exit` / `quit` | Closes the custom wrapper runtime cleanly and returns control to native system terminals. | `exit` |
+
+---
+
+## 🧠 Agent Memory & Self-Updating Prompts
+
+Both features are opt-in per agent in `agents.json` and store their files under `AGENT_MEMORY_DIR` (default `memory/`, next to `agents.json`).
+
+**Action log (`log_to_memory`).** Every command an agent attempts — including denied and blocked ones — is appended to `memory/agent_log/<agent>.md` by the shell itself, not by the model:
+
+```text
+- 2026-12-20T14:41:11 | tool | `ls` | ok | 83 chars | request: "list files"
+- 2026-12-20T14:41:11 | prompt_update | 42 chars | request: "optimize yourself"
+```
+
+Only the command, outcome (`ok`, `exit_N`, `permission_denied`, `path_blocked`, `operator_blocked`, `timeout`, ...), output *size* and your request are recorded. **Command output is never logged**, so secrets an agent happens to read don't end up in a file you might commit. The last five entries are shown to the agent on each request so it can review its own recent changes.
+
+**Self-updating prompt (`self_update_prompt`).** The agent may reply `{"update_prompt": "<text>"}` to store a short *refinement* (max 1500 characters). Guard rails:
+
+* Your `system_prompt` in `agents.json` is never modified. The refinement is saved separately in `memory/agent_prompts/<agent>.json` and shown to the agent *below* the original, labelled as unable to override it.
+* A new refinement **replaces** the previous one; every version is kept in the file's `history` so you can audit or roll back by hand.
+* It cannot change permissions: `allowed_tools`, the sandbox and the path checks are enforced in code, not by the prompt.
+* Inspect with `shell:prompt @agent`, wipe with `shell:prompt @agent reset`. Refinements persist across `shell:reload` and restarts.
+* Treat the memory folder as agent-writable data: review the refinement file before trusting it, and note that an agent with broad tools (like `dev` with `"all"`) can also edit these files directly.
 
 ---
 
 ## 🛡️ Security Boundaries
 
-* **Path Traversal Blocker:** If an LLM response attempts to breach containment using parent directory notation (`..`) or points to absolute critical systemic root systems (like `/etc`, `/var`, `/home`), the wrapper halts execution at the wrapper engine layer and registers a `Path Violation Blocked` protection prompt.
-* **Whitelisted Command Enforcement:** Even if given `"all"` tool privileges, commands run strictly through a `shutil.which` verification wrapper check. If an agent tries to invoke a non-existent or restricted script environment command, it returns a safe exception trace rather than freezing terminal background pipelines.
+* **No shell for agents:** an agent's `{"execute": "..."}` command is parsed into an argument list and run directly (never through `bash -c`). Chaining (`&&`, `;`), pipes, redirection and substitution (`$(...)`, backticks) are refused with a `Shell Operator Blocked` message; quoted text such as `git commit -m "a | b"` is fine. One command per agent turn.
+* **Path Traversal Blocker:** every argument (including values inside options like `--git-dir=../x` or `-C..`) is resolved to its real path, symlinks included. Anything that lands outside the agent's `working_directory` — `..` escapes, absolute paths like `/etc`, `~` — is halted with `Path Violation Blocked`. Tools must be invoked by bare name (`git`, not `/usr/bin/git`).
+* **Whitelisted Command Enforcement:** only binaries listed in `allowed_tools` run, and each must exist on the system (`shutil.which`). The `"all"` wildcard does **not** cover shells and launchers (`bash`, `sh`, `env`, `sudo`, `xargs`, `timeout`, ...); grant those explicitly by name if you really want them.
+* **Know the limits:** this is a path-and-permission guard, not OS-level isolation. A tool you allow can still do whatever *it* can do — `"all"` includes interpreters such as `python`, and `git` can run hooks or aliases. Grant the narrowest `allowed_tools` list you can, and use a container or VM for untrusted workloads. Commands you type yourself (no `@`) run in native Bash with your full privileges.
 
 ---
 

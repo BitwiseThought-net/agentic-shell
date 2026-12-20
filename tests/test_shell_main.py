@@ -168,8 +168,10 @@ class TestMainReloadCommand:
         _feed_inputs(monkeypatch, ["shell:reload", "exit"])
         shell.main()
         # Called once at startup, once on reload.
-        assert env_calls.count(".env") == 2
-        assert agent_calls.count("agents.json") == 2
+        env_path = str(isolated_cwd / ".env")
+        agents_path = str(isolated_cwd / "agents.json")
+        assert env_calls.count(env_path) == 2
+        assert agent_calls.count(agents_path) == 2
         out = capsys.readouterr().out
         assert "synchronized" in out
 
@@ -235,3 +237,64 @@ class TestMainAddToolCommand:
         shell.main()
         out = capsys.readouterr().out
         assert "@ghost not found" in out
+
+
+class TestScriptEntryPoint:
+    """`./shell.py` must actually start the REPL when executed as a script."""
+
+    def test_running_as_script_invokes_main(self, isolated_cwd, monkeypatch, capsys):
+        import os
+        import runpy
+
+        monkeypatch.setattr("builtins.input", lambda _prompt="": "exit")
+        script = os.path.abspath(shell.__file__)
+        runpy.run_path(script, run_name="__main__")
+        assert "Exiting custom shell." in capsys.readouterr().out
+
+
+class TestMainRobustness:
+    def test_reload_still_finds_config_after_cd(self, isolated_cwd, monkeypatch, capsys, tmp_path_factory):
+        import json
+        (isolated_cwd / "agents.json").write_text(json.dumps(
+            {"team_name": "T", "agents": [{"name": "a", "working_directory": "./ws"}]}))
+        elsewhere = tmp_path_factory.mktemp("elsewhere")
+        _feed_inputs(monkeypatch, [f"cd {elsewhere}", "shell:reload", "exit"])
+        shell.main()
+        out = capsys.readouterr().out
+        assert "Failed to load agent configuration" not in out
+        assert not (elsewhere / "ws").exists()
+
+    def test_cd_handles_quoted_path_with_spaces(self, isolated_cwd, monkeypatch):
+        import os
+        target = isolated_cwd / "dir with  spaces"
+        target.mkdir()
+        _feed_inputs(monkeypatch, [f'cd "{target}"', "exit"])
+        shell.main()
+        assert os.getcwd() == str(target)
+
+    def test_cd_expands_tilde(self, isolated_cwd, monkeypatch):
+        import os
+        monkeypatch.setenv("HOME", str(isolated_cwd))
+        sub = isolated_cwd / "sub"
+        sub.mkdir()
+        _feed_inputs(monkeypatch, ["cd ~/sub", "exit"])
+        shell.main()
+        assert os.getcwd() == str(sub)
+
+    def test_agent_message_preserves_original_spacing(self, isolated_cwd, monkeypatch, make_agent):
+        received = []
+        agent = make_agent(name="bot")
+        monkeypatch.setattr(agent, "activate", lambda q: received.append(q))
+        monkeypatch.setattr(shell, "load_agent_team", lambda path: shell.AI_AGENTS.update(bot=agent))
+        _feed_inputs(monkeypatch, ['@bot  commit -m   "a  b"', "exit"])
+        shell.main()
+        assert received == ['commit -m   "a  b"']
+
+    def test_agent_with_no_message_gets_empty_string(self, isolated_cwd, monkeypatch, make_agent):
+        received = []
+        agent = make_agent(name="bot")
+        monkeypatch.setattr(agent, "activate", lambda q: received.append(q))
+        monkeypatch.setattr(shell, "load_agent_team", lambda path: shell.AI_AGENTS.update(bot=agent))
+        _feed_inputs(monkeypatch, ["@bot", "exit"])
+        shell.main()
+        assert received == [""]
