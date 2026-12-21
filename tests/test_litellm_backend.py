@@ -405,7 +405,8 @@ class TestStatusAndPreflight:
         assert litellm.requests == []
 
     def test_base_url_credentials_are_never_displayed(self):
-        shell.ENV_CONFIG.update({"LITELLM_BASE_URL": "https://user:hunter2@h.example.com:4000/x", "LITELLM_API_KEY": KEY})
+        # Deliberately fake credentials: this test proves they are stripped from output.
+        shell.ENV_CONFIG.update({"LITELLM_BASE_URL": "https://user:hunter2@h.example.com:4000/x", "LITELLM_API_KEY": KEY})  # trufflehog:ignore
         text = "\n".join(shell.llm_status_lines(check=False))
         assert "hunter2" not in text and "https://h.example.com:4000/x" in text
 
