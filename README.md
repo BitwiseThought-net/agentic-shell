@@ -88,6 +88,7 @@ Use this when you run a [LiteLLM proxy](https://docs.litellm.ai/docs/simple_prox
    LITELLM_BASE_URL=https://litellm.example.com:4000
    LITELLM_MODEL=my-model-name
    ```
+   `litellm.example.com` is only a **placeholder**: replace it with your real proxy address. `example.com`, `example.net`, `example.org` and `.example` are reserved by IANA for documentation and are not services, so the shell refuses to contact them (it never sends a request, or your API key, to those names).
    The base URL may end with `/`, or with `/v1`, or carry a path prefix (`https://example.com/litellm`); it is normalized. Use `https://` for anything remote.
 3. Provide the API key. **Preferred: keep it out of files entirely** by exporting it in the shell that launches the tool:
    ```bash
@@ -136,6 +137,7 @@ custom-shell> shell:llm
 | Message | Cause and fix |
 | :--- | :--- |
 | `ERROR_CONFIG: LiteLLM needs both LITELLM_BASE_URL and LITELLM_API_KEY` | One of the two is missing. Set both, then `shell:reload`. |
+| `LITELLM_BASE_URL is invalid ... reserved documentation domain` | The URL still has the `example.com`/`.net`/`.org` placeholder. Put your real proxy address in `LITELLM_BASE_URL` (or `OLLAMA_HOST` for Ollama). |
 | `LITELLM_BASE_URL is invalid ... must start with http:// or https://` | Add the scheme, e.g. `https://litellm.example.com:4000`. |
 | `ERROR_AUTH ... rejected the API key (HTTP 401/403)` | Wrong or expired key, or the key isn't allowed to use that model. |
 | `ERROR_CONNECTION_FAILED ... Could not reach LiteLLM` | Wrong host/port, proxy down, firewall, or `http://` used against an `https://` port. |
@@ -318,6 +320,8 @@ pytest
 ```
 
 This runs the full suite in `tests/` against `shell.py` and `help_manager.py`.
+
+The suite never relies on outside servers. An autouse fixture in `tests/conftest.py` makes any test that resolves or connects to a non-loopback host fail immediately; tests talk only to their own fake servers on `127.0.0.1`. Fake hostnames use the reserved `.test` TLD (RFC 2606), and `tests/test_network_policy.py` fails if an `example.com`/`.net`/`.org` host appears in a test.
 To reproduce the coverage report and badges shown above locally:
 
 ```bash

@@ -37,6 +37,48 @@ def isolated_cwd(tmp_path, monkeypatch):
     return tmp_path
 
 
+class ExternalNetworkBlocked(BaseException):
+    """Raised when a test tries to reach a non-loopback host.
+
+    Deliberately a BaseException so no `except Exception` / `except OSError` in the code under test can
+    swallow it and let a test pass while silently depending on an outside server."""
+
+
+def _is_loopback(host):
+    import ipaddress
+    if host is None or host in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def forbid_external_network(monkeypatch):
+    """Tests may only talk to loopback (their own fake servers). Anything else is a bug.
+
+    This keeps the suite from relying on third-party servers (e.g. the IANA example domains,
+    which are documentation placeholders, not services, and must not be used for testing)."""
+    import socket
+    real_getaddrinfo = socket.getaddrinfo
+    real_connect = socket.socket.connect
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        if isinstance(name, str) and name and not _is_loopback(name):
+            raise ExternalNetworkBlocked(f"test tried to resolve external host {name!r}")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def guarded_connect(self, address):
+        if isinstance(address, tuple) and not _is_loopback(address[0]):
+            raise ExternalNetworkBlocked(f"test tried to connect to external address {address[0]!r}")
+        return real_connect(self, address)
+
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+
+
 @pytest.fixture(autouse=True)
 def hermetic_llm_environment(monkeypatch):
     """A developer's real LITELLM_* / LLM_PROVIDER variables must never leak into (or be hit by) tests."""
