@@ -394,6 +394,31 @@ def _keepalive_socket_options():
     return options
 
 
+# IANA reserves these names for documentation (RFC 2606). They are not services, and their operator asks
+# that they not be relied on for testing or monitoring. The shell therefore never contacts them, which also
+# means a placeholder pasted from documentation can never send a real API key to a server you do not own.
+RESERVED_DOCUMENTATION_DOMAINS = ("example.com", "example.net", "example.org")
+
+
+def _reserved_documentation_host(host):
+    """True for example.com / .net / .org (and any subdomain) and the reserved .example TLD."""
+    name = (host or "").lower().rstrip(".")
+    return (name == "example" or name.endswith(".example")
+            or any(name == d or name.endswith("." + d) for d in RESERVED_DOCUMENTATION_DOMAINS))
+
+
+def _reserved_host_message(host):
+    return (f"'{host}' is a reserved documentation domain (example.com/.net/.org). It is not a service and must "
+            "not be used for testing or monitoring; replace it with your real server address")
+
+
+def _hostname_of(url):
+    try:
+        return urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
 def _http_request(method, url, headers, payload, connect_timeout, read_timeout):
     """
     Minimal stdlib HTTP(S) client returning (status, body_text). Separate connect and read
@@ -403,6 +428,8 @@ def _http_request(method, url, headers, payload, connect_timeout, read_timeout):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("the URL must start with http:// or https:// (for example https://litellm.example.com:4000)")
+    if _reserved_documentation_host(parts.hostname):
+        raise ValueError(_reserved_host_message(parts.hostname))
     https = parts.scheme == "https"
     port = parts.port or (443 if https else 80)
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
@@ -792,6 +819,10 @@ class AgenticAI:
             "system": system_prompt,
             "stream": False
         }
+
+        host = _hostname_of(self.ollama_url)
+        if _reserved_documentation_host(host):
+            return f"ERROR_CONFIG: OLLAMA_HOST is invalid: {_reserved_host_message(host)}."
 
         try:
             data = json.dumps(payload).encode("utf-8")

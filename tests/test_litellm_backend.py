@@ -104,7 +104,7 @@ class TestProviderSelection:
         assert cfg["provider"] == "ollama" and cfg["provider_note"] == ""
 
     def test_base_url_alone_selects_litellm(self):
-        shell.ENV_CONFIG["LITELLM_BASE_URL"] = "https://llm.example.com:4000"
+        shell.ENV_CONFIG["LITELLM_BASE_URL"] = "https://llm.test:4000"
         assert shell.resolve_llm_settings()["provider"] == "litellm"
 
     def test_explicit_provider_overrides_autodetect(self):
@@ -267,7 +267,7 @@ class TestLiteLLMRequests:
         shell.ENV_CONFIG["LITELLM_BASE_URL"] = "https://h"
         assert agent().query_llm("s", "p").startswith("ERROR_CONFIG")
 
-    @pytest.mark.parametrize("bad", ["litellm.example.com:4000", "ftp://h", "http://", "http://h:notaport"])
+    @pytest.mark.parametrize("bad", ["litellm.test:4000", "ftp://h", "http://", "http://h:notaport"])
     def test_invalid_base_url(self, agent, bad):
         shell.ENV_CONFIG.update({"LITELLM_BASE_URL": bad, "LITELLM_API_KEY": KEY})
         out = agent().query_llm("s", "p")
@@ -318,9 +318,9 @@ class TestTransport:
                 seen["closed"] = True
 
         monkeypatch.setattr(shell.http.client, "HTTPSConnection", FakeConn)
-        status, text = shell._http_request("POST", "https://llm.example.com/p?q=1", {"X": "y"}, {"a": 1}, 3, 9)
+        status, text = shell._http_request("POST", "https://llm.test/p?q=1", {"X": "y"}, {"a": 1}, 3, 9)
         assert (status, text) == (200, '{"ok": true}')
-        assert seen["host"] == "llm.example.com" and seen["port"] == 443
+        assert seen["host"] == "llm.test" and seen["port"] == 443
         assert (seen["connect_timeout"], seen["read_timeout"]) == (3, 9)
         assert seen["target"] == "/p?q=1" and seen["headers"]["Content-Type"] == "application/json"
         assert json.loads(seen["body"]) == {"a": 1} and seen["closed"]
@@ -409,9 +409,9 @@ class TestStatusAndPreflight:
 
     def test_base_url_credentials_are_never_displayed(self):
         # Deliberately fake credentials: this test proves they are stripped from output.
-        shell.ENV_CONFIG.update({"LITELLM_BASE_URL": "https://user:hunter2@h.example.com:4000/x", "LITELLM_API_KEY": KEY})  # trufflehog:ignore
+        shell.ENV_CONFIG.update({"LITELLM_BASE_URL": "https://user:hunter2@h.test:4000/x", "LITELLM_API_KEY": KEY})  # trufflehog:ignore
         text = "\n".join(shell.llm_status_lines(check=False))
-        assert "hunter2" not in text and "https://h.example.com:4000/x" in text
+        assert "hunter2" not in text and "https://h.test:4000/x" in text
 
     def test_display_url_handles_garbage(self):
         assert shell._display_url("not a url") == "not a url"
