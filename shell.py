@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import http.client
 import socket
+import base64
 import os
 import re
 import shlex
@@ -56,7 +57,7 @@ def load_env_config(env_path=".env"):
 LAUNCHER_BINARIES = frozenset({
     "sh", "bash", "dash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox",
     "env", "sudo", "su", "doas", "xargs", "nohup", "exec", "eval", "chroot",
-    "setsid", "timeout", "nice", "watch", "script",
+    "setsid", "timeout", "nice", "watch", "script", "pwsh", "powershell",
 })
 
 DEFAULT_OLLAMA_TIMEOUT = 120.0
@@ -91,12 +92,99 @@ def _now():
     return datetime.datetime.now().isoformat(timespec="seconds")
 
 
-def _tokenize_command(command_string):
+# ---------------------------------------------------------------------------
+# Platform support: Linux / macOS / Windows, with PowerShell as an optional native shell.
+#
+# Agents never use a shell (argv execution), so what changes per platform is how a
+# command is split, how program names are matched, and which programs count as launchers.
+# The "native shell" (what runs commands you type WITHOUT a leading @) is separate and
+# selectable: see resolve_native_shell().
+# ---------------------------------------------------------------------------
+IS_WINDOWS = os.name == "nt"
+
+# Extensions Windows resolves for a bare command name (a subset of PATHEXT, lower case).
+WINDOWS_EXECUTABLE_EXTENSIONS = (".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse",
+                                 ".wsf", ".wsh", ".msc", ".ps1")
+# Agents may only start real programs. .bat/.cmd/.ps1/.vbs are interpreted by another shell
+# (cmd.exe re-parses arguments), which would reopen the injection the argv design closes.
+WINDOWS_RUNNABLE_EXTENSIONS = (".exe", ".com")
+# Windows-only launchers: like bash/sh they can run arbitrary nested commands.
+WINDOWS_LAUNCHER_BINARIES = frozenset({
+    "cmd", "wsl", "mshta", "rundll32", "regsvr32", "cscript", "wscript", "msiexec",
+    "schtasks", "runas", "forfiles", "pcalua", "conhost", "powershell_ise",
+})
+
+NATIVE_SHELL_CHOICES = ("auto", "system", "pwsh", "powershell", "bash")
+
+
+def _canonical_binary(name, windows=None):
+    """Name used to compare programs. Windows is case-insensitive and treats git == git.exe."""
+    windows = IS_WINDOWS if windows is None else windows
+    if not windows:
+        return name
+    lowered = name.lower()
+    for ext in WINDOWS_EXECUTABLE_EXTENSIONS:
+        if lowered.endswith(ext):
+            return lowered[: -len(ext)]
+    return lowered
+
+
+def _is_launcher(name, windows=None):
+    windows = IS_WINDOWS if windows is None else windows
+    canonical = _canonical_binary(name, windows)
+    return canonical in LAUNCHER_BINARIES or (windows and canonical in WINDOWS_LAUNCHER_BINARIES)
+
+
+def _has_path_part(name, windows=None):
+    """True if a program name carries a directory part (agents must use bare names)."""
+    windows = IS_WINDOWS if windows is None else windows
+    return "/" in name or (windows and ("\\" in name or ":" in name))
+
+
+def _split_windows(command_string):
     """
-    Splits a command into an argv list (POSIX quoting rules) and reports
-    whether it contains shell control syntax. Returns (argv, has_operators).
-    Raises ValueError on unbalanced quotes.
+    Windows command splitter. Unlike shlex's non-POSIX mode, a quote may start or end
+    anywhere inside a word (--message="a b", --format="%h | %s"), and backslashes are
+    ordinary characters (C:\\work\\repo). Both ' and " delimit quoted runs.
+    Returns (argv, has_operators); unquoted ( ) ; < > | & or a backtick or "$(" count
+    as shell syntax. Raises ValueError on an unbalanced quote.
     """
+    argv, current, quote, in_token, operators = [], [], None, False, False
+    for index, ch in enumerate(command_string):
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                current.append(ch)
+        elif ch in "\"'":
+            quote, in_token = ch, True
+        elif ch.isspace():
+            if in_token:
+                argv.append("".join(current))
+                current, in_token = [], False
+        else:
+            if ch in "();<>|&`" or command_string.startswith("$(", index):
+                operators = True
+            current.append(ch)
+            in_token = True
+    if quote:
+        raise ValueError("No closing quotation")
+    if in_token:
+        argv.append("".join(current))
+    return argv, operators
+
+
+def _tokenize_command(command_string, windows=None):
+    """
+    Splits a command into an argv list and reports whether it contains shell control
+    syntax. Returns (argv, has_operators). Raises ValueError on unbalanced quotes.
+
+    POSIX uses POSIX rules (shlex). Windows uses _split_windows so that backslashes in
+    paths (C:\\work\\repo) are NOT treated as escape characters.
+    """
+    windows = IS_WINDOWS if windows is None else windows
+    if windows:
+        return _split_windows(command_string)
     lexer = shlex.shlex(command_string, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""  # '#' is an ordinary character (e.g. `git commit -m '#12'`)
@@ -106,6 +194,101 @@ def _tokenize_command(command_string):
         for tok in argv
     )
     return argv, has_operators
+
+
+def resolve_native_shell():
+    """
+    Decides which shell runs commands typed without a leading '@'.
+
+    NATIVE_SHELL (real environment variable first, then .env):
+      auto        Windows: pwsh, else powershell, else the system shell (cmd.exe).
+                  Linux/macOS: the system shell (/bin/sh), exactly as before.
+      system      subprocess shell=True (cmd.exe on Windows, /bin/sh elsewhere).
+      pwsh        PowerShell 7+ (also available on Linux/macOS).
+      powershell  Windows PowerShell 5.1 (powershell.exe).
+      bash        bash -c.
+    Returns {"requested", "kind", "path", "note", "error"}; kind is None when the
+    requested shell cannot be found (error says why).
+    """
+    requested = (os.environ.get("NATIVE_SHELL", "").strip()
+                 or str(ENV_CONFIG.get("NATIVE_SHELL", "auto"))).strip().lower() or "auto"
+    note = ""
+    if requested not in NATIVE_SHELL_CHOICES:
+        note = f"Unknown NATIVE_SHELL '{requested}' (use one of: {', '.join(NATIVE_SHELL_CHOICES)}); using 'auto'."
+        requested = "auto"
+    result = {"requested": requested, "kind": "system", "path": None, "note": note, "error": ""}
+    if requested == "auto":
+        if IS_WINDOWS:
+            for candidate in ("pwsh", "powershell"):
+                found = shutil.which(candidate)
+                if found:
+                    result.update(kind=candidate, path=found)
+                    break
+        return result
+    if requested == "system":
+        return result
+    found = shutil.which(requested)
+    if found:
+        result.update(kind=requested, path=found)
+    else:
+        result.update(kind=None, error=f"NATIVE_SHELL={requested} but '{requested}' was not found on PATH.")
+    return result
+
+
+def native_shell_argv(kind, path, user_input):
+    """Builds the argv for a non-system native shell. PowerShell gets the script Base64-encoded
+    (UTF-16LE), which removes every command-line quoting layer between Python and PowerShell."""
+    if kind in ("pwsh", "powershell"):
+        encoded = base64.b64encode(user_input.encode("utf-16-le")).decode("ascii")
+        return [path, "-NoLogo", "-NoProfile", "-EncodedCommand", encoded]
+    return [path, "-c", user_input]  # bash
+
+
+def run_native_command(user_input):
+    """Runs a command typed without '@' in the configured native shell."""
+    cfg = resolve_native_shell()
+    if cfg["kind"] is None:
+        print(f"❌ {cfg['error']} Set NATIVE_SHELL to another value (see README) and run shell:reload.", file=sys.stderr)
+    elif cfg["kind"] == "system":
+        subprocess.run(user_input, shell=True)
+    else:
+        subprocess.run(native_shell_argv(cfg["kind"], cfg["path"], user_input))
+
+
+def native_shell_status_lines():
+    cfg = resolve_native_shell()
+    names = {"system": "the system shell (cmd.exe on Windows, /bin/sh elsewhere)",
+             "pwsh": "PowerShell 7+ (pwsh)", "powershell": "Windows PowerShell (powershell.exe)", "bash": "bash"}
+    lines = []
+    if cfg["note"]:
+        lines.append(f"⚠️ {cfg['note']}")
+    if cfg["kind"] is None:
+        lines.append(f"❌ {cfg['error']}")
+    else:
+        lines.append(f"🐚 Native commands (typed without @) run in: {names[cfg['kind']]}"
+                     + (f"  [{cfg['path']}]" if cfg["path"] else ""))
+    return lines
+
+
+def _prepare_windows_console():
+    """No-op off Windows. Turns on ANSI colors in the console and stops emoji from crashing
+    a console or redirected stream whose code page cannot encode them."""
+    if not IS_WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +683,21 @@ class AgenticAI:
             return True
         root = os.path.realpath(self.workspace_path)
         candidate = os.path.realpath(os.path.join(root, token))
-        return not (candidate == root or candidate.startswith(root + os.sep))
+        root_cmp, candidate_cmp = os.path.normcase(root), os.path.normcase(candidate)
+        return not (candidate_cmp == root_cmp or candidate_cmp.startswith(root_cmp + os.sep))
+
+    def _windows_executable_problem(self, resolved):
+        """Why this resolved program may not be started by an agent on Windows, or None if it may."""
+        name = os.path.basename(resolved)
+        if os.path.splitext(resolved)[1].lower() not in WINDOWS_RUNNABLE_EXTENSIONS:
+            return (f"❌ Permission Denied: @{self.name} may only run .exe/.com programs on Windows "
+                    f"('{name}' is a script or batch file that another shell would re-parse).")
+        folder = os.path.normcase(os.path.dirname(os.path.abspath(resolved)))
+        for unsafe in (self.workspace_path, os.getcwd()):
+            if folder == os.path.normcase(os.path.abspath(unsafe)):
+                return (f"❌ Permission Denied: '{name}' sits in the workspace or current directory, "
+                        f"which Windows searches first; @{self.name} may only run programs installed on PATH.")
+        return None
 
     def _argument_violates_sandbox(self, arg):
         """Checks one argv element, including values embedded in options (--opt=VAL, -oVAL)."""
@@ -529,19 +726,26 @@ class AgenticAI:
 
         # 1. Base Binary Permission Check
         base_binary = argv[0]
-        if "/" in base_binary:
+        if _has_path_part(base_binary):
             return f"❌ Path Violation Blocked: @{self.name} must invoke tools by bare name, not path ('{base_binary}').", "path_blocked"
 
-        if base_binary in self.tools:
+        if _canonical_binary(base_binary) in {_canonical_binary(t) for t in self.tools}:
             has_permission = True
         else:
-            has_permission = "all" in self.tools and base_binary not in LAUNCHER_BINARIES
+            has_permission = "all" in self.tools and not _is_launcher(base_binary)
 
         if not has_permission:
             return f"❌ Permission Denied: @{self.name} is not authorized to run '{base_binary}'.", "permission_denied"
 
-        if not shutil.which(base_binary):
+        resolved = shutil.which(base_binary)
+        if not resolved:
             return f"❌ System Error: Command binary '{base_binary}' not found on this system.", "not_found"
+
+        if IS_WINDOWS:
+            problem = self._windows_executable_problem(resolved)
+            if problem:
+                return problem, "permission_denied"
+            argv = [resolved] + argv[1:]  # run exactly the file we vetted, never a second PATH/cwd lookup
 
         # 2. No shell syntax: one command at a time.
         if has_operators:
@@ -744,6 +948,8 @@ def load_agent_team(config_path="agents.json"):
         print(f"⚠️ Warning: Failed to load agent configuration ({e}). Running without AI.\n")
 
 def main():
+    _prepare_windows_console()
+
     # Anchor config files to the startup directory so `cd` never breaks shell:reload.
     startup_dir = os.getcwd()
     env_path = os.path.join(startup_dir, ".env")
@@ -753,6 +959,8 @@ def main():
     load_agent_team(agents_path)
     if resolve_llm_settings()["provider"] == "litellm":
         show_llm_status()
+    if resolve_native_shell()["kind"] != "system":
+        print("\n".join(native_shell_status_lines()) + "\n")
 
     while True:
         try:
@@ -789,6 +997,8 @@ def main():
                 load_agent_team(agents_path)
                 if resolve_llm_settings()["provider"] == "litellm":
                     show_llm_status()
+                if resolve_native_shell()["kind"] != "system":
+                    print("\n".join(native_shell_status_lines()))
                 print("🔄 Hot-reloading help_manager module components...")
                 importlib.reload(help_manager)
                 print("✨ Core systems completely synchronized.\n")
@@ -809,6 +1019,10 @@ def main():
                         print(f"ℹ️ Tool '{new_tool}' is already assigned to @{target_agent}")
                 else:
                     print(f"❌ Agent @{target_agent} not found.")
+                continue
+
+            if cmd == "shell:native":
+                print("\n".join(native_shell_status_lines()) + "\n")
                 continue
 
             if cmd == "shell:llm":
@@ -839,10 +1053,10 @@ def main():
                     print(f"❌ Agent @{agent_name} not found.")
                 continue
 
-            # Native Bash Fall-Through Engine: anything not explicitly
-            # handled above is forwarded directly to the underlying shell.
+            # Native Fall-Through Engine: anything not explicitly handled above is
+            # forwarded to the configured native shell (see resolve_native_shell()).
             try:
-                subprocess.run(user_input, shell=True)
+                run_native_command(user_input)
             except Exception as e:
                 print(f"Error: {e}", file=sys.stderr)
 

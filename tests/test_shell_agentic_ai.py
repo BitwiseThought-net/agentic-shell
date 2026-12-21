@@ -6,6 +6,7 @@ import urllib.error
 import pytest
 
 import shell
+from _markers import requires_posix
 
 
 class TestInit:
@@ -61,6 +62,7 @@ class TestInit:
         assert agent.ollama_url == "http://localhost:11434/api/generate"
         assert agent.model == "llama3"
 
+    @requires_posix
     def test_stores_basic_attributes(self, make_agent):
         agent = make_agent(name="dev", role="developer", tools=["git", "ls"])
         assert agent.name == "dev"
@@ -84,11 +86,13 @@ class TestExecuteSystemToolPermissions:
         assert "@dev" in result
         assert "docker" in result
 
+    @requires_posix
     def test_allows_binary_explicitly_listed(self, make_agent):
         agent = make_agent(tools=["echo"])
         result = agent.execute_system_tool("echo hi")
         assert "Permission Denied" not in result
 
+    @requires_posix
     def test_all_grants_any_binary(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("echo hi")
@@ -103,16 +107,19 @@ class TestExecuteSystemToolPermissions:
 
 
 class TestExecuteSystemToolPathTraversal:
+    @requires_posix
     def test_blocks_dotdot_combined_with_forbidden_path(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("cat ../ /etc/passwd")
         assert "Path Violation Blocked" in result
 
+    @requires_posix
     def test_blocks_absolute_forbidden_path(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("cat /etc/passwd")
         assert "Path Violation Blocked" in result
 
+    @requires_posix
     def test_blocks_home_directory_reference(self, make_agent):
         agent = make_agent(tools=["all"])
         # Needs a "/" somewhere for the traversal check to even trigger;
@@ -120,12 +127,14 @@ class TestExecuteSystemToolPathTraversal:
         result = agent.execute_system_tool("cat ~/secrets")
         assert "Path Violation Blocked" in result
 
+    @requires_posix
     def test_allows_plain_command_with_no_slashes(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("echo hello")
         assert "Path Violation Blocked" not in result
         assert "hello" in result
 
+    @requires_posix
     def test_allows_path_inside_own_workspace(self, make_agent, tmp_path):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool(f"ls {agent.workspace_path}")
@@ -133,6 +142,7 @@ class TestExecuteSystemToolPathTraversal:
 
 
 class TestExecuteSystemToolExecution:
+    @requires_posix
     def test_returns_stdout_on_success(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("echo hello-world")
@@ -143,16 +153,19 @@ class TestExecuteSystemToolExecution:
         result = agent.execute_system_tool("pwd")
         assert result.strip() == agent.workspace_path
 
+    @requires_posix
     def test_returns_stderr_on_nonzero_exit(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("ls nonexistent_file_xyz")
         assert result.strip() != ""
 
+    @requires_posix
     def test_returns_exit_code_message_when_no_output(self, make_agent):
         agent = make_agent(tools=["all"])
         result = agent.execute_system_tool("true")
         assert "Command completed with exit code 0." in result
 
+    @requires_posix
     def test_prints_tool_executed_banner(self, make_agent, capsys):
         agent = make_agent(name="dev", tools=["all"])
         agent.execute_system_tool("echo hi")
@@ -160,6 +173,7 @@ class TestExecuteSystemToolExecution:
         assert "Tool Executed" in out
         assert "@dev" in out
 
+    @requires_posix
     def test_timeout_is_caught(self, make_agent, monkeypatch):
         agent = make_agent(tools=["all"])
 
@@ -170,6 +184,7 @@ class TestExecuteSystemToolExecution:
         result = agent.execute_system_tool("echo hi")
         assert "timed out" in result
 
+    @requires_posix
     def test_generic_exception_is_caught(self, make_agent, monkeypatch):
         agent = make_agent(tools=["all"])
 
@@ -270,6 +285,7 @@ class TestActivate:
         out = capsys.readouterr().out
         assert "ERROR_CONNECTION_FAILED" in out
 
+    @requires_posix
     def test_executes_tool_when_json_execute_directive_returned(self, make_agent, monkeypatch, capsys):
         agent = make_agent(tools=["all"])
         monkeypatch.setattr(
@@ -281,6 +297,7 @@ class TestActivate:
         assert "System Result" in out
         assert "from-agent" in out
 
+    @requires_posix
     def test_strips_markdown_json_fences_before_parsing(self, make_agent, monkeypatch, capsys):
         agent = make_agent(tools=["all"])
         monkeypatch.setattr(
@@ -337,11 +354,13 @@ class TestSandboxEscapes:
         assert os.path.dirname(agent.workspace_path) == str(tmp_path)
         return agent
 
+    @requires_posix
     def test_f1_relative_dotdot_alone_is_blocked(self, secret_agent):
         result = secret_agent.execute_system_tool("cat ../secret.txt")
         assert "Path Violation Blocked" in result
         assert "TOP-SECRET" not in result
 
+    @requires_posix
     def test_f2_command_chaining_is_refused(self, secret_agent):
         result = secret_agent.execute_system_tool("ls && cat ../secret.txt")
         assert "Shell Operator Blocked" in result
@@ -353,14 +372,17 @@ class TestSandboxEscapes:
     def test_other_shell_operators_are_refused(self, secret_agent, cmd):
         assert "Shell Operator Blocked" in secret_agent.execute_system_tool(cmd)
 
+    @requires_posix
     def test_f3_command_substitution_is_refused(self, secret_agent):
         result = secret_agent.execute_system_tool("cat $(echo ../secret.txt)")
         assert "Shell Operator Blocked" in result
         assert "TOP-SECRET" not in result
 
+    @requires_posix
     def test_backtick_substitution_is_refused(self, secret_agent):
         assert "Shell Operator Blocked" in secret_agent.execute_system_tool("cat `echo x`")
 
+    @requires_posix
     def test_symlink_pointing_outside_is_blocked(self, secret_agent, tmp_path):
         os.symlink(tmp_path / "secret.txt", os.path.join(secret_agent.workspace_path, "link"))
         result = secret_agent.execute_system_tool("cat link")
@@ -374,37 +396,44 @@ class TestSandboxEscapes:
     def test_escape_via_options_and_absolute_paths_is_blocked(self, secret_agent, cmd):
         assert "Path Violation Blocked" in secret_agent.execute_system_tool(cmd)
 
+    @requires_posix
     def test_path_with_dotdot_that_stays_inside_is_allowed(self, secret_agent):
         os.makedirs(os.path.join(secret_agent.workspace_path, "a"))
         result = secret_agent.execute_system_tool("ls a/..")
         assert "Path Violation Blocked" not in result
 
+    @requires_posix
     def test_binary_invoked_by_path_is_rejected(self, make_agent):
         agent = make_agent(tools=["all"])
         assert "Path Violation Blocked" in agent.execute_system_tool("/bin/echo hi")
         assert "Path Violation Blocked" in agent.execute_system_tool("./script.sh")
 
+    @requires_posix
     def test_all_does_not_cover_shell_launchers(self, make_agent):
         agent = make_agent(name="dev", tools=["all"])
         for launcher in ("bash -c id", "sh -c id", "env id", "sudo id", "xargs echo"):
             result = agent.execute_system_tool(launcher)
             assert "Permission Denied" in result, launcher
 
+    @requires_posix
     def test_launcher_can_be_granted_explicitly(self, make_agent):
         agent = make_agent(tools=["env"])
         result = agent.execute_system_tool("env true")
         assert "Permission Denied" not in result
 
+    @requires_posix
     def test_quoted_metacharacters_are_plain_arguments(self, make_agent):
         agent = make_agent(tools=["echo"])
         result = agent.execute_system_tool('echo "a | b; c && d"')
         assert result.strip() == "a | b; c && d"
 
+    @requires_posix
     def test_no_shell_expansion_happens(self, make_agent, monkeypatch):
         monkeypatch.setenv("SOME_SECRET_VAR", "leaked")
         agent = make_agent(tools=["echo"])
         assert agent.execute_system_tool("echo $SOME_SECRET_VAR").strip() == "$SOME_SECRET_VAR"
 
+    @requires_posix
     def test_unbalanced_quote_reports_syntax_error(self, make_agent):
         agent = make_agent(tools=["all"])
         assert "Syntax Error" in agent.execute_system_tool('echo "unterminated')
@@ -413,10 +442,12 @@ class TestSandboxEscapes:
         agent = make_agent(tools=["all"])
         assert "System Error" in agent.execute_system_tool('""')
 
+    @requires_posix
     def test_hash_is_not_treated_as_a_comment(self, make_agent):
         agent = make_agent(tools=["echo"])
         assert agent.execute_system_tool("echo issue #12").strip() == "issue #12"
 
+    @requires_posix
     def test_command_runs_without_stdin(self, make_agent):
         # `cat` with no args would block on stdin forever if it were inherited.
         agent = make_agent(tools=["cat"])
