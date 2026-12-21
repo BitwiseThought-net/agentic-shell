@@ -5,13 +5,13 @@
 
 # 🐚 Agentic Terminal Shell Wrapper
 
-> Stop choosing between a static command line and isolated AI tools. This lightweight Linux shell wrapper seamlessly blends your native Bash ecosystem with autonomous agent teams running on a local Ollama server or a remote LiteLLM proxy, your choice-giving you secure, context-aware AI automation directly inside your terminal, bounded by real system permission engines you control.
+> Stop choosing between a static command line and isolated AI tools. This lightweight shell wrapper (Linux, macOS and Windows) seamlessly blends your native shell (Bash on Linux/macOS, PowerShell on Windows) with autonomous agent teams running on a local Ollama server or a remote LiteLLM proxy, your choice-giving you secure, context-aware AI automation directly inside your terminal, bounded by real system permission engines you control.
 
 ---
 
 ## ✨ Features
 
-* **Bash Fall-Through Engine:** Works just like your native terminal. Any standard command (`ls`, `cd`, `grep`, `docker`) bypasses the AI layer and executes directly in Bash.
+* **Native Shell Fall-Through Engine:** Works just like your native terminal. Any standard command (`ls`, `cd`, `grep`, `docker`) bypasses the AI layer and executes directly in your native shell: Bash/sh on Linux and macOS, **PowerShell on Windows** (or any shell you pick with `NATIVE_SHELL`). See [Windows & PowerShell](#-windows--powershell).
 * **Local-first, remote-optional LLM backends:** Run fully local inference with [Ollama](https://ollama.com) (nothing leaves your machine), or point the shell at any local or remote [LiteLLM](https://docs.litellm.ai) proxy. Pure Python standard library, no packages to install.
 * **Deterministic Sandbox Scoping:** Every agent is strictly containerized to a dedicated filesystem path defined in JSON, neutralizing path traversal or rogue execution behaviors.
 * **Live System Hot-Reloading:** Modify your runtime infrastructure variables (`.env`), add tool permissions, or update agent behaviors (`agents.json`) and refresh them instantly mid-session with `shell:reload`.
@@ -51,10 +51,13 @@ The shell talks to **one** backend at a time. Pick whichever fits; you can switc
 | Selected when | `LITELLM_BASE_URL` is **not** set | `LITELLM_BASE_URL` **is** set |
 
 ### 2. File Deployment
-Clone or copy `shell.py`, `help_manager.py`, `agents.json` into a project directory and make the shell executable:
+Clone or copy `shell.py`, `help_manager.py`, `agents.json` into a project directory.
+
+On Linux/macOS, make the shell executable:
 ```bash
 chmod +x shell.py
 ```
+On Windows there is nothing to make executable; start it with `python .\shell.py` (see [Windows & PowerShell](#-windows--powershell)).
 
 ### 3. Environment Allocation (`.env`)
 
@@ -186,7 +189,7 @@ To enter your newly created hybrid terminal workspace, run:
 ```
 
 ### 1. Running Standard Shell Commands
-Standard inputs automatically fall through cleanly straight into native Bash:
+Standard inputs automatically fall through cleanly straight into your native shell (Bash/sh on Linux and macOS, PowerShell on Windows):
 ```bash
 custom-shell> ls -la | grep "shell"
 custom-shell> mkdir testing_dir
@@ -210,7 +213,65 @@ The shell implements custom commands to allow you to configure system interactio
 | `shell:addtool` | Inject an execution permission string dynamically into a running agent session. | `shell:addtool @git_guru docker` |
 | `shell:llm` | Show the active LLM backend (local Ollama or LiteLLM) and test the connection. | `shell:llm` |
 | `shell:prompt` | Show or clear an agent's self-written prompt refinements (agents with `self_update_prompt` only). | `shell:prompt @dev show` / `shell:prompt @dev reset` |
+| `shell:native` | Show which shell runs commands you type without `@` (and whether it was found). | `shell:native` |
 | `exit` / `quit` | Closes the custom wrapper runtime cleanly and returns control to native system terminals. | `exit` |
+
+---
+
+## 🪟 Windows & PowerShell
+
+The shell runs on Windows. Commands you type without `@` are executed by **PowerShell** (PowerShell 7 `pwsh` if installed, otherwise Windows PowerShell `powershell.exe`), and the agent sandbox has Windows-specific protections.
+
+> **Status.** Windows support is new. It was developed and tested on Linux with a real PowerShell 7, plus unit tests that simulate Windows rules (command parsing, program-name matching, launcher blocking). The suite also runs on `windows-latest` in CI (non-blocking while it stabilizes). Treat it as beta on Windows and report anything odd.
+
+### Quick start (PowerShell)
+
+Requires Python 3.10+ (developed on 3.12). Run from the project folder:
+
+```powershell
+python .\shell.py                       # or: py .\shell.py
+```
+
+Configure the backend exactly as in [step 3](#3-environment-allocation-env), using PowerShell syntax:
+
+```powershell
+Copy-Item .env.template .env             # then edit .env (Option A local Ollama, or Option B LiteLLM)
+$env:LITELLM_API_KEY = 'sk-...'          # preferred over storing the key in .env; lasts for this PowerShell session
+```
+
+PowerShell 7 is a separate install (`winget install Microsoft.PowerShell`); Windows PowerShell 5.1 ships with Windows.
+
+### Choosing the native shell (`NATIVE_SHELL`)
+
+Set it in `.env` or as an environment variable (the environment variable wins), then run `shell:reload`:
+
+| Value | Runs typed commands in |
+| :--- | :--- |
+| `auto` (default) | Windows: `pwsh`, else `powershell`, else the system shell (`cmd.exe`). Linux/macOS: the system shell (`/bin/sh`), exactly as before. |
+| `system` | The system shell: `cmd.exe` on Windows, `/bin/sh` elsewhere. |
+| `pwsh` | PowerShell 7+ (also works on Linux and macOS). |
+| `powershell` | Windows PowerShell 5.1 (`powershell.exe`). |
+| `bash` | `bash -c` (for example Git Bash or WSL's bash on PATH). |
+
+If you request a shell that isn't installed, the shell tells you and runs nothing; it never silently uses a different one. `shell:native` shows what is active.
+
+### How typed commands behave
+
+* Each command runs in a **fresh PowerShell process** (`-NoProfile`, so your PowerShell profile is not loaded). Variables, `$env:` changes and aliases do not carry over to the next command, just as `export` doesn't in the Bash version.
+* `cd` is handled by the shell itself, so the directory **does** persist. Use `cd`, not `Set-Location`, to change directory.
+* Your command is handed to PowerShell Base64-encoded, so quotes, `$`, `|`, `&`, `;` and backticks arrive exactly as typed.
+* Starting PowerShell costs roughly 0.3 s per command (measured with PowerShell 7.4).
+
+### Agents on Windows
+
+Agents never use a shell (see [Security Boundaries](#️-security-boundaries)), so PowerShell cmdlets and aliases are **not** available to them:
+
+* `allowed_tools` must be real programs found on `PATH`, such as `git`, `python`, `node`, `docker`, `systeminfo`, `tasklist`, `ipconfig`, `whoami`. `ls`, `cat`, `dir` and `echo` are PowerShell/cmd built-ins, not programs; and the Linux tools in the `sys_admin` example (`df`, `free`, `uname`) don't exist on Windows.
+* Names match case-insensitively and `.exe` is optional (`Git`, `git` and `git.exe` are the same tool).
+* Only `.exe`/`.com` programs run. `.bat`, `.cmd`, `.ps1` and `.vbs` files are refused, because another shell would re-parse their arguments.
+* Programs must be called by bare name (not `C:\...\x.exe` or `..\x.exe`), must come from `PATH`, and must not sit in the agent's workspace or the current directory (Windows searches those first).
+* `cmd`, `powershell`, `pwsh`, `wsl`, `bash`, `mshta`, `rundll32` and similar launchers are **not** covered by `"all"`. Granting one explicitly lets that agent run anything, which defeats the sandbox.
+* The `.env` permission warning is Linux/macOS only; on Windows the shell does not inspect file ACLs, so prefer `$env:LITELLM_API_KEY`.
 
 ---
 
@@ -244,6 +305,7 @@ Only the command, outcome (`ok`, `exit_N`, `permission_denied`, `path_blocked`, 
 * **Whitelisted Command Enforcement:** only binaries listed in `allowed_tools` run, and each must exist on the system (`shutil.which`). The `"all"` wildcard does **not** cover shells and launchers (`bash`, `sh`, `env`, `sudo`, `xargs`, `timeout`, ...); grant those explicitly by name if you really want them.
 * **Remote backends see your data:** with LiteLLM, every prompt (your messages, agent instructions and recent action log lines) goes to the proxy and on to whichever provider it routes to. Use local Ollama for anything confidential. Always use `https://` for remote proxies; the shell sends the API key as a bearer token and never prints or logs it (error text is redacted).
 * **Protect the API key:** prefer exporting `LITELLM_API_KEY` over storing it in `.env`. An agent with broad tools (e.g. `"all"` in a workspace containing `.env`) can read that file, so give agents narrow `allowed_tools` and a dedicated `working_directory`.
+* **Windows:** program names are matched case-insensitively without `.exe`; only `.exe`/`.com` programs run; launchers such as `cmd`, `powershell`, `pwsh` and `wsl` are excluded from `"all"`; and the file that runs is the exact path the shell resolved and checked. Details in [Windows & PowerShell](#-windows--powershell).
 * **Know the limits:** this is a path-and-permission guard, not OS-level isolation. A tool you allow can still do whatever *it* can do — `"all"` includes interpreters such as `python`, and `git` can run hooks or aliases. Grant the narrowest `allowed_tools` list you can, and use a container or VM for untrusted workloads. Commands you type yourself (no `@`) run in native Bash with your full privileges.
 
 ---
@@ -274,6 +336,13 @@ genbadge tests -i pytest-results.xml -o badges/tests-badge.svg --local
 On every pull request, `.github/workflows/tests-python.yml` runs this same suite,
 posts a coverage summary as a PR comment, and commits the refreshed
 `badges/*.svg` files back to the branch.
+
+`.github/workflows/tests-windows.yml` additionally runs the suite on `windows-latest`. It is
+marked `continue-on-error` (reported, not blocking) while Windows support stabilizes. Tests that
+run real POSIX programs (`echo`, `ls`, `cat`, ...) carry the `@requires_posix` marker from
+`tests/_markers.py` and are skipped on Windows; the Windows rules themselves are covered everywhere by
+simulated-platform tests in `tests/test_platform_support.py`, and the tests that drive a real
+`pwsh` skip automatically when PowerShell 7 is not installed.
 
 ---
 

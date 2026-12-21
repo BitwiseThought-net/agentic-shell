@@ -15,6 +15,7 @@ import pytest
 
 import shell
 from test_shell_main import _feed_inputs
+from _markers import requires_posix
 
 KEY = "sk-test-secret-1234"
 
@@ -330,6 +331,7 @@ class TestTransport:
 
 
 class TestActivateWithLiteLLM:
+    @requires_posix
     def test_agent_runs_a_command_returned_by_the_proxy(self, litellm, agent, capsys):
         litellm.reply(body=completion('```json\n{"execute": "echo from-proxy"}\n```'))
         agent().activate("do it")
@@ -349,6 +351,7 @@ class TestActivateWithLiteLLM:
         out = capsys.readouterr().out
         assert "ERROR_CONFIG" in out and "Response" not in out
 
+    @requires_posix
     def test_api_key_never_reaches_output_prompt_or_memory_log(self, litellm, tmp_path, capsys):
         litellm.reply(401, {"error": {"message": f"bad key {KEY}"}})
         litellm.reply(body=completion('{"execute": "echo ok"}'))
@@ -458,6 +461,7 @@ class TestShellIntegration:
         shell.main()
         assert "STATUS-LINE" not in capsys.readouterr().out
 
+    @requires_posix
     def test_startup_and_reload_probe_litellm(self, isolated_cwd, monkeypatch, capsys):
         (isolated_cwd / ".env").write_text("LITELLM_BASE_URL=https://h\nLITELLM_API_KEY=k\n")
         os.chmod(isolated_cwd / ".env", 0o600)
@@ -466,6 +470,7 @@ class TestShellIntegration:
         shell.main()
         assert capsys.readouterr().out.count("STATUS-LINE") == 2
 
+    @requires_posix
     def test_world_readable_env_with_key_triggers_warning(self, isolated_cwd, capsys):
         path = isolated_cwd / ".env"
         path.write_text("LITELLM_API_KEY=abc\n")
@@ -473,6 +478,7 @@ class TestShellIntegration:
         shell.load_env_config(str(path))
         assert "chmod 600" in capsys.readouterr().out
 
+    @requires_posix
     def test_private_env_or_env_without_key_is_silent(self, isolated_cwd, capsys):
         path = isolated_cwd / ".env"
         path.write_text("LITELLM_API_KEY=abc\n")

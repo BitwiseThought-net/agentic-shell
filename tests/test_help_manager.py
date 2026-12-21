@@ -1,4 +1,5 @@
 import help_manager
+from _markers import requires_posix
 
 
 class TestDisplayHelp:
@@ -18,6 +19,7 @@ class TestDisplayHelp:
         out = capsys.readouterr().out
         assert "No active agents running" in out
 
+    @requires_posix
     def test_lists_each_active_agent(self, capsys):
         class DummyAgent:
             def __init__(self, role, tools):

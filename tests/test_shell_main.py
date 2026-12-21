@@ -14,6 +14,7 @@ import pytest
 
 import shell
 import help_manager
+from _markers import requires_posix
 
 
 def _feed_inputs(monkeypatch, commands):
@@ -72,6 +73,7 @@ class TestMainLoopControl:
 
 
 class TestMainNativeFallThrough:
+    @requires_posix
     def test_unmatched_command_is_forwarded_to_bash(self, isolated_cwd, monkeypatch, capfd):
         _feed_inputs(monkeypatch, ["echo from-native-shell", "exit"])
         shell.main()
@@ -86,6 +88,7 @@ class TestMainNativeFallThrough:
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
+    @requires_posix
     def test_subprocess_error_during_fallthrough_is_reported(self, isolated_cwd, monkeypatch, capsys):
         import subprocess as subprocess_module
 
