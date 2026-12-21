@@ -33,6 +33,8 @@ def display_help(active_agents=None):
     print(f"  {CLR_CMD}shell:addtool{CLR_RESET}     - Grants an execution binary target to a running agent.")
     print(f"                      Format:  {CLR_CMD}shell:addtool {CLR_ARG}<agent_name> <tool_name>{CLR_RESET}")
     print(f"                      Example: {CLR_MUTED}shell:addtool @git_guru docker{CLR_RESET}")
+    print(f"  {CLR_CMD}shell:llm{CLR_RESET}         - Shows the active LLM backend (local Ollama or LiteLLM) and tests the connection.")
+    print(f"                      Example: {CLR_MUTED}shell:llm{CLR_RESET}")
     print(f"  {CLR_CMD}shell:prompt{CLR_RESET}      - Shows or clears the self-written prompt refinements of an agent")
     print(f"                      (only agents with {CLR_ARG}\"self_update_prompt\": true{CLR_RESET}).")
     print(f"                      Format:  {CLR_CMD}shell:prompt {CLR_ARG}<agent_name> [show|reset]{CLR_RESET}")

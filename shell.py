@@ -6,6 +6,9 @@ import shutil
 import importlib
 import urllib.request
 import urllib.error
+import urllib.parse
+import http.client
+import socket
 import os
 import re
 import shlex
@@ -42,6 +45,8 @@ def load_env_config(env_path=".env"):
                     key, value = line.split("=", 1)
                     ENV_CONFIG[key.strip()] = value.strip().strip('"').strip("'")
         print("\033[1;32m🔐 Secure system environment settings successfully mounted.\033[0m")
+        if os.name == "posix" and ENV_CONFIG.get("LITELLM_API_KEY") and os.stat(env_path).st_mode & 0o077:
+            print(f"\033[1;33m⚠️ '{env_path}' holds an API key but is readable by other users. Run: chmod 600 {env_path}\033[0m")
     except Exception as e:
         print(f"⚠️ Error reading environmental configuration file: {e}")
 
@@ -103,6 +108,251 @@ def _tokenize_command(command_string):
     return argv, has_operators
 
 
+# ---------------------------------------------------------------------------
+# LLM backends
+#
+# Two interchangeable backends serve every agent:
+#   * "ollama"  - a local Ollama server (native /api/generate). The default.
+#   * "litellm" - any OpenAI-compatible LiteLLM proxy, local or remote
+#                 (POST {base}/v1/chat/completions, Bearer auth). The wire
+#                 contract and variable names follow BitwiseThought-net/LLM-Career-Coach.
+# If LLM_PROVIDER is unset, LiteLLM is used when LITELLM_BASE_URL is set,
+# otherwise Ollama. Real environment variables override .env for these keys,
+# so an API key never has to be written to disk.
+# ---------------------------------------------------------------------------
+LLM_ENV_KEYS = frozenset({
+    "LLM_PROVIDER", "LITELLM_BASE_URL", "LITELLM_API_KEY", "LITELLM_MODEL",
+    "LITELLM_MAX_TOKENS", "LITELLM_TIMEOUT", "LITELLM_KEEP_ALIVE", "OLLAMA_NUM_CTX",
+})
+LLM_PROVIDERS = ("ollama", "litellm")
+DEFAULT_LITELLM_TIMEOUT = 550.0     # read timeout; keep below any reverse proxy's own timeout
+LITELLM_CONNECT_TIMEOUT = 10.0      # an unreachable proxy fails fast instead of burning the read budget
+LITELLM_PREFLIGHT_TIMEOUT = 15.0
+DEFAULT_LITELLM_MAX_TOKENS = 10000
+DEFAULT_OLLAMA_NUM_CTX = 16384
+DEFAULT_LITELLM_KEEP_ALIVE = "30m"
+LITELLM_TEMPERATURE = 0.3
+LLM_ERROR_PREFIXES = ("ERROR_CONNECTION_FAILED", "ERROR_TIMEOUT", "ERROR_AUTH", "ERROR_HTTP", "ERROR_CONFIG")
+
+
+def _setting(key, default=""):
+    """Reads an LLM setting: real environment (non-empty) first, then .env, then default."""
+    if key in LLM_ENV_KEYS:
+        from_env = os.environ.get(key, "").strip()
+        if from_env:
+            return from_env
+    value = ENV_CONFIG.get(key, default)
+    return default if value is None else value
+
+
+def _number(value, default, cast=float):
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_base_url(raw):
+    """'https://h:4000/', '.../v1' and '.../v1/' all become the proxy root (path prefixes are kept)."""
+    base = (raw or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
+    return base
+
+
+def _display_url(url):
+    """The URL without any user:password@ part, safe to print."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.hostname:
+            host = parts.hostname + (f":{parts.port}" if parts.port else "")
+            return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
+    except ValueError:
+        pass
+    return url
+
+
+def _redact(text, secret):
+    """Removes the API key from any text that might be shown or logged."""
+    return text.replace(secret, "***") if secret else text
+
+
+def resolve_llm_settings():
+    """Computes the effective LLM settings from the environment and .env (see README)."""
+    requested = str(_setting("LLM_PROVIDER", "")).strip().lower()
+    base_url = _normalize_base_url(_setting("LITELLM_BASE_URL", ""))
+    note = ""
+    if requested in LLM_PROVIDERS:
+        provider = requested
+    else:
+        provider = "litellm" if base_url else "ollama"
+        if requested:
+            note = f"Unknown LLM_PROVIDER '{requested}' (use 'ollama' or 'litellm'); auto-selected '{provider}'."
+    ollama_model = ENV_CONFIG.get("OLLAMA_MODEL", "llama3")
+    return {
+        "provider": provider,
+        "provider_note": note,
+        "base_url": base_url,
+        "api_key": str(_setting("LITELLM_API_KEY", "")).strip(),
+        "model": str(_setting("LITELLM_MODEL", "")).strip() or ollama_model,
+        "timeout": _number(_setting("LITELLM_TIMEOUT", ""), DEFAULT_LITELLM_TIMEOUT),
+        "max_tokens": _number(_setting("LITELLM_MAX_TOKENS", ""), DEFAULT_LITELLM_MAX_TOKENS, int),
+        "num_ctx": _number(_setting("OLLAMA_NUM_CTX", ""), DEFAULT_OLLAMA_NUM_CTX, int),
+        "keep_alive": str(_setting("LITELLM_KEEP_ALIVE", "")).strip() or DEFAULT_LITELLM_KEEP_ALIVE,
+    }
+
+
+def _keepalive_socket_options():
+    """A non-streaming completion sends nothing until the model finishes; probe so idle-dropping NATs keep the link."""
+    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 60), ("TCP_KEEPCNT", 5)):
+        if hasattr(socket, name):  # not every OS has these
+            options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
+    return options
+
+
+def _http_request(method, url, headers, payload, connect_timeout, read_timeout):
+    """
+    Minimal stdlib HTTP(S) client returning (status, body_text). Separate connect and read
+    timeouts, TCP keepalive, no redirects, no proxies. Raises ValueError for a bad URL and
+    OSError / http.client.HTTPException (TimeoutError included) for network failures.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("the URL must start with http:// or https:// (for example https://litellm.example.com:4000)")
+    https = parts.scheme == "https"
+    port = parts.port or (443 if https else 80)
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    connection_class = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    connection = connection_class(parts.hostname, port, timeout=connect_timeout)
+    try:
+        connection.connect()
+        for level, option, value in _keepalive_socket_options():
+            try:
+                connection.sock.setsockopt(level, option, value)
+            except OSError:
+                pass
+        connection.sock.settimeout(read_timeout)
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request_headers = dict(headers)
+        if body is not None:
+            request_headers["Content-Type"] = "application/json"
+        connection.request(method, target, body=body, headers=request_headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode("utf-8", errors="replace")
+    finally:
+        connection.close()
+
+
+def _error_text(body_text, api_key, limit=300):
+    """Extracts a readable message from an OpenAI/LiteLLM-style error body, with the key redacted."""
+    message = body_text
+    try:
+        data = json.loads(body_text)
+        if isinstance(data, dict):
+            error = data.get("error")
+            candidate = error.get("message") if isinstance(error, dict) else (error or data.get("detail") or data.get("message"))
+            if isinstance(candidate, str) and candidate.strip():
+                message = candidate
+    except ValueError:
+        pass
+    flat = re.sub(r"\s+", " ", _redact(str(message), api_key)).strip()
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _litellm_failure(status, body_text, api_key, base_url):
+    """Maps a non-2xx LiteLLM answer to the shell's ERROR_* convention."""
+    if status in (401, 403):
+        return f"ERROR_AUTH: LiteLLM at {_display_url(base_url)} rejected the API key (HTTP {status}). Check LITELLM_API_KEY."
+    hint = ""
+    if status in (301, 302, 307, 308):
+        hint = " The server redirected the request; check whether LITELLM_BASE_URL should use https:// instead of http://."
+    return (f"ERROR_HTTP: LiteLLM at {_display_url(base_url)} returned an error (HTTP {status}): "
+            f"{_error_text(body_text, api_key)}{hint}")
+
+
+def _models_listed(body_text):
+    """Model ids from a GET /v1/models answer, or None if the body isn't the expected shape."""
+    try:
+        data = json.loads(body_text)
+        return [m["id"] for m in data["data"] if isinstance(m, dict) and "id" in m]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def llm_status_lines(check=True):
+    """Describes the active LLM backend and (optionally) probes it. Never raises, never shows the key."""
+    cfg = resolve_llm_settings()
+    lines = []
+    if cfg["provider_note"]:
+        lines.append(f"⚠️ {cfg['provider_note']}")
+    if cfg["provider"] == "litellm":
+        lines += [f"🔌 LLM backend: LiteLLM proxy",
+                  f"   Base URL : {_display_url(cfg['base_url']) or '(not set)'}",
+                  f"   Model    : {cfg['model']}",
+                  f"   API key  : {'set' if cfg['api_key'] else 'NOT SET'}",
+                  f"   Timeout  : {cfg['timeout']:g}s read, {LITELLM_CONNECT_TIMEOUT:g}s connect"]
+        if not cfg["base_url"] or not cfg["api_key"]:
+            lines.append("❌ LITELLM_BASE_URL and LITELLM_API_KEY must both be set.")
+            return lines
+        if check:
+            lines += _probe_litellm(cfg)
+    else:
+        host = ENV_CONFIG.get("OLLAMA_HOST", "localhost")
+        port = ENV_CONFIG.get("OLLAMA_PORT", "11434")
+        lines += ["🔌 LLM backend: local Ollama",
+                  f"   Address  : http://{host}:{port}",
+                  f"   Model    : {cfg['model']}"]
+        if check:
+            lines += _probe_ollama(host, port, cfg["model"])
+    return lines
+
+
+def _probe_litellm(cfg):
+    url = cfg["base_url"] + "/v1/models"
+    try:
+        status, body = _http_request("GET", url, {"Authorization": f"Bearer {cfg['api_key']}"}, None,
+                                     LITELLM_CONNECT_TIMEOUT, LITELLM_PREFLIGHT_TIMEOUT)
+    except ValueError as e:
+        return [f"❌ LITELLM_BASE_URL is invalid: {e}."]
+    except (OSError, http.client.HTTPException) as e:
+        return [f"❌ Cannot reach LiteLLM at {_display_url(cfg['base_url'])}: {_redact(str(e), cfg['api_key'])}"]
+    if 200 <= status < 300:
+        lines = [f"✅ LiteLLM is reachable (HTTP {status})."]
+        listed = _models_listed(body)
+        if listed is not None and cfg["model"] not in listed:
+            lines.append(f"⚠️ Model '{cfg['model']}' is not in the proxy's model list. Set LITELLM_MODEL "
+                         "(a proxy with wildcard routes may still accept it).")
+        return lines
+    return [f"❌ {_litellm_failure(status, body, cfg['api_key'], cfg['base_url'])}"]
+
+
+def _probe_ollama(host, port, model):
+    try:
+        status, body = _http_request("GET", f"http://{host}:{port}/api/tags", {}, None,
+                                     LITELLM_CONNECT_TIMEOUT, LITELLM_CONNECT_TIMEOUT)
+    except ValueError as e:
+        return [f"❌ OLLAMA_HOST/OLLAMA_PORT are invalid: {e}."]
+    except (OSError, http.client.HTTPException) as e:
+        return [f"❌ Cannot reach Ollama at http://{host}:{port} ({e}). Is `ollama serve` running?"]
+    if not 200 <= status < 300:
+        return [f"❌ Ollama answered /api/tags with HTTP {status}."]
+    lines = [f"✅ Ollama is reachable (HTTP {status})."]
+    try:
+        names = [m["name"] for m in json.loads(body)["models"]]
+    except (ValueError, KeyError, TypeError):
+        return lines
+    if not any(n == model or n.split(":")[0] == model for n in names):
+        lines.append(f"⚠️ Model '{model}' is not pulled. Run: ollama pull {model}")
+    return lines
+
+
+def show_llm_status(check=True):
+    for line in llm_status_lines(check):
+        print(line)
+    print()
+
+
 class AgenticAI:
     def __init__(self, name, role, system_prompt, tools, working_directory, base_dir=None,
                  memory_dir=None, log_to_memory=False, self_update_prompt=False):
@@ -129,6 +379,13 @@ class AgenticAI:
             self.timeout = float(ENV_CONFIG.get("OLLAMA_TIMEOUT", DEFAULT_OLLAMA_TIMEOUT))
         except (TypeError, ValueError):
             self.timeout = DEFAULT_OLLAMA_TIMEOUT
+
+        # Backend selection (local Ollama by default, or a LiteLLM proxy). Resolved at
+        # construction, so changes to .env / the environment need `shell:reload`.
+        self.llm = resolve_llm_settings()
+        if self.llm["provider"] == "litellm":
+            self.model = self.llm["model"]
+            self.timeout = self.llm["timeout"]
 
         # Optional persistent memory: an action log and/or self-written prompt refinements.
         # Both are opt-in per agent and need a memory_dir.
@@ -349,6 +606,50 @@ class AgenticAI:
         except Exception as e:
             return f"ERROR_PARSING: {str(e)}"
 
+    def query_llm(self, system_prompt, prompt):
+        """Sends the prompt to whichever backend is configured (local Ollama or a LiteLLM proxy)."""
+        if self.llm["provider"] == "litellm":
+            return self.query_litellm(system_prompt, prompt)
+        return self.query_ollama(system_prompt, prompt)
+
+    def query_litellm(self, system_prompt, prompt):
+        """POSTs an OpenAI-style chat completion to {LITELLM_BASE_URL}/v1/chat/completions."""
+        cfg = self.llm
+        if not cfg["base_url"] or not cfg["api_key"]:
+            return "ERROR_CONFIG: LiteLLM needs both LITELLM_BASE_URL and LITELLM_API_KEY (see README)."
+        url = cfg["base_url"] + "/v1/chat/completions"
+        body = {
+            "model": cfg["model"],
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
+            "max_tokens": cfg["max_tokens"],
+            "temperature": LITELLM_TEMPERATURE,
+            # Ollama-specific extras, forwarded by LiteLLM when it fronts Ollama.
+            "options": {"num_ctx": cfg["num_ctx"]},
+            "keep_alive": cfg["keep_alive"],
+        }
+        headers = {"Authorization": f"Bearer {cfg['api_key']}"}
+        try:
+            status, text = _http_request("POST", url, headers, body, LITELLM_CONNECT_TIMEOUT, cfg["timeout"])
+            if status == 400:
+                # A backend that rejects the Ollama-only parameters: retry once without them.
+                body.pop("options"), body.pop("keep_alive")
+                status, text = _http_request("POST", url, headers, body, LITELLM_CONNECT_TIMEOUT, cfg["timeout"])
+        except ValueError as e:
+            return f"ERROR_CONFIG: LITELLM_BASE_URL is invalid: {e}."
+        except TimeoutError:
+            return (f"ERROR_TIMEOUT: LiteLLM at {_display_url(cfg['base_url'])} did not answer within "
+                    f"{cfg['timeout']:g}s (raise LITELLM_TIMEOUT, but keep it below any reverse proxy's own timeout).")
+        except (OSError, http.client.HTTPException) as e:
+            return (f"ERROR_CONNECTION_FAILED: Could not reach LiteLLM at {_display_url(cfg['base_url'])}. "
+                    f"({_redact(str(e), cfg['api_key'])})")
+        if not 200 <= status < 300:
+            return _litellm_failure(status, text, cfg["api_key"], cfg["base_url"])
+        try:
+            content = json.loads(text)["choices"][0]["message"]["content"]
+            return (content or "").strip() if isinstance(content, (str, type(None))) else str(content)
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            return f"ERROR_PARSING: unexpected LiteLLM response shape ({type(e).__name__})."
+
     def _build_system_prompt(self):
         """Original prompt + learned refinements + self-update notice + recent actions + workspace boundary."""
         prompt = self.system_prompt or ""
@@ -374,9 +675,9 @@ class AgenticAI:
             self._current_request = ""
 
     def _activate(self, user_query):
-        ai_response = self.query_ollama(self._build_system_prompt(), user_query)
+        ai_response = self.query_llm(self._build_system_prompt(), user_query)
 
-        if "ERROR_CONNECTION_FAILED" in ai_response or ai_response.startswith("ERROR_TIMEOUT"):
+        if "ERROR_CONNECTION_FAILED" in ai_response or ai_response.startswith(LLM_ERROR_PREFIXES):
             print(f"❌ {ai_response}\n")
             return
 
@@ -450,6 +751,8 @@ def main():
 
     load_env_config(env_path)
     load_agent_team(agents_path)
+    if resolve_llm_settings()["provider"] == "litellm":
+        show_llm_status()
 
     while True:
         try:
@@ -484,6 +787,8 @@ def main():
                 load_env_config(env_path)
                 print("🔄 Reloading agent configurations from disk...")
                 load_agent_team(agents_path)
+                if resolve_llm_settings()["provider"] == "litellm":
+                    show_llm_status()
                 print("🔄 Hot-reloading help_manager module components...")
                 importlib.reload(help_manager)
                 print("✨ Core systems completely synchronized.\n")
@@ -504,6 +809,10 @@ def main():
                         print(f"ℹ️ Tool '{new_tool}' is already assigned to @{target_agent}")
                 else:
                     print(f"❌ Agent @{target_agent} not found.")
+                continue
+
+            if cmd == "shell:llm":
+                show_llm_status()
                 continue
 
             if cmd == "shell:prompt":

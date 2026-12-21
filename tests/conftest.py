@@ -38,6 +38,13 @@ def isolated_cwd(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def hermetic_llm_environment(monkeypatch):
+    """A developer's real LITELLM_* / LLM_PROVIDER variables must never leak into (or be hit by) tests."""
+    for key in shell.LLM_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def reset_shell_globals():
     """
     Snapshots and restores shell.py's module-level mutable globals so that
