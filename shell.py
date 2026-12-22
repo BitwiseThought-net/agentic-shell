@@ -61,6 +61,7 @@ LAUNCHER_BINARIES = frozenset({
 })
 
 DEFAULT_OLLAMA_TIMEOUT = 120.0
+DEFAULT_TOOL_TIMEOUT = 30.0  # seconds one agent command may run; per agent: "tool_timeout"
 
 # Agent memory (see README "Agent Memory & Self-Updating Prompts").
 DEFAULT_MEMORY_DIR = "memory"
@@ -565,11 +566,18 @@ def show_llm_status(check=True):
 
 class AgenticAI:
     def __init__(self, name, role, system_prompt, tools, working_directory, base_dir=None,
-                 memory_dir=None, log_to_memory=False, self_update_prompt=False):
+                 memory_dir=None, log_to_memory=False, self_update_prompt=False,
+                 tool_timeout=None):
         self.name = name
         self.role = role
         self.system_prompt = system_prompt
         self.tools = tools  # Specific commands or ["all"]
+        try:
+            self.tool_timeout = float(tool_timeout)
+        except (TypeError, ValueError):
+            self.tool_timeout = DEFAULT_TOOL_TIMEOUT
+        if not 0 < self.tool_timeout <= 86400:  # also rejects nan and inf
+            self.tool_timeout = DEFAULT_TOOL_TIMEOUT
 
         # Resolve and create the agent's unique sandbox directory path.
         # Relative paths resolve against base_dir (the config file's folder)
@@ -793,13 +801,13 @@ class AgenticAI:
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                timeout=30
+                timeout=self.tool_timeout
             )
             output = result.stdout if result.returncode == 0 else result.stderr
             status = "ok" if result.returncode == 0 else f"exit_{result.returncode}"
             return (output if output.strip() else f"Command completed with exit code {result.returncode}."), status
         except subprocess.TimeoutExpired:
-            return "❌ Execution Error: Command timed out after 30 seconds.", "timeout"
+            return f"❌ Execution Error: Command timed out after {self.tool_timeout:g} seconds.", "timeout"
         except Exception as e:
             return f"❌ Execution Error: {str(e)}", "error"
 
@@ -969,6 +977,7 @@ def load_agent_team(config_path="agents.json"):
                 memory_dir=memory_dir,
                 log_to_memory=bool(agent_data.get("log_to_memory", False)),
                 self_update_prompt=bool(agent_data.get("self_update_prompt", False)),
+                tool_timeout=agent_data.get("tool_timeout"),
             )
             print(f"  └─ Registered agent: @{name} (Workspace: {new_agents[name].raw_workspace})")
 
