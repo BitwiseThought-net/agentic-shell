@@ -508,3 +508,29 @@ class TestActivateOddJson:
         agent.activate("hi")
         assert calls == []
         assert "Response" in capsys.readouterr().out
+
+
+class TestToolTimeout:
+    @pytest.mark.parametrize("value, expected", [
+        (None, 30), ("abc", 30), (0, 30), (-1, 30), ("nan", 30), ("inf", 30), (900, 900), ("45", 45),
+    ])
+    def test_value_is_validated(self, tmp_path, value, expected):
+        agent = shell.AgenticAI("a", "r", "p", ["all"], str(tmp_path), tool_timeout=value)
+        assert agent.tool_timeout == expected
+
+    def test_loaded_from_config_and_passed_to_subprocess(self, isolated_cwd, monkeypatch):
+        (isolated_cwd / "agents.json").write_text('{"agents": [{"name": "slow", "tool_timeout": 900}]}')
+        shell.load_agent_team("agents.json")
+        assert shell.AI_AGENTS["slow"].tool_timeout == 900
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen.update(kwargs)
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+        monkeypatch.setattr(shell.shutil, "which", lambda name: "/bin/tool.exe")
+        monkeypatch.setattr(shell.subprocess, "run", fake_run)
+        agent = shell.AI_AGENTS["slow"]
+        agent.tools = ["tool"]
+        assert "after 900 seconds" in agent.execute_system_tool("tool")
+        assert seen["timeout"] == 900

@@ -174,10 +174,11 @@ Configure your agent permissions and working sandboxes. The shell will automatic
 }
 ```
 
-Optional per-agent switches (both default to `false`):
+Optional per-agent settings (the two switches default to `false`):
 
 | Key | Effect |
 | :--- | :--- |
+| `tool_timeout` | Seconds one command may run before it is stopped (default `30`, at most `86400`). Raise it for agents whose tools are slow. |
 | `log_to_memory` | The shell appends one line per tool run to `memory/agent_log/<agent>.md` and reminds the agent of its last few actions on each request. |
 | `self_update_prompt` | The agent may store its own prompt refinements (see **Agent Memory & Self-Updating Prompts** below). |
 
