@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import urllib.error
 
 import pytest
@@ -148,9 +149,12 @@ class TestExecuteSystemToolExecution:
         result = agent.execute_system_tool("echo hello-world")
         assert result.strip() == "hello-world"
 
-    def test_runs_inside_workspace_directory(self, make_agent):
+    def test_runs_inside_workspace_directory(self, make_agent, monkeypatch):
+        # Ask Python, not `pwd`: on Windows that is Git's MSYS tool, which prints /c/... paths.
+        monkeypatch.setenv("PATH", os.path.dirname(sys.executable), prepend=os.pathsep)
         agent = make_agent(tools=["all"])
-        result = agent.execute_system_tool("pwd")
+        python = os.path.basename(sys.executable)
+        result = agent.execute_system_tool(f'{python} -c "import os; print(os.getcwd())"')
         assert result.strip() == agent.workspace_path
 
     @requires_posix

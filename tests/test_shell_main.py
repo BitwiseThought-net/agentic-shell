@@ -278,6 +278,7 @@ class TestMainRobustness:
     def test_cd_expands_tilde(self, isolated_cwd, monkeypatch):
         import os
         monkeypatch.setenv("HOME", str(isolated_cwd))
+        monkeypatch.setenv("USERPROFILE", str(isolated_cwd))  # what "~" expands from on Windows
         sub = isolated_cwd / "sub"
         sub.mkdir()
         _feed_inputs(monkeypatch, ["cd ~/sub", "exit"])

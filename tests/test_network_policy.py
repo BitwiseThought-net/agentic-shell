@@ -57,6 +57,7 @@ class TestTestSuiteNetworkGuard:
         from conftest import _is_loopback
         assert _is_loopback(host)
 
+    @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="this Python has no AF_UNIX sockets")
     def test_unix_style_connect_addresses_are_not_misjudged(self, tmp_path):
         sock = socket.socket(socket.AF_UNIX)
         with pytest.raises(FileNotFoundError):

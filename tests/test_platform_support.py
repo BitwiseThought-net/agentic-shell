@@ -295,6 +295,7 @@ class TestNativeShellExecution:
         assert shell.native_shell_argv("bash", "/b/bash", "echo $HOME") == ["/b/bash", "-c", "echo $HOME"]
 
     def test_system_shell_path_is_exactly_the_old_behaviour(self, monkeypatch):
+        monkeypatch.setenv("NATIVE_SHELL", "system")  # "auto" picks PowerShell on Windows
         calls = []
         monkeypatch.setattr(shell.subprocess, "run", lambda *a, **k: calls.append((a, k)))
         shell.run_native_command("echo hi")
@@ -347,6 +348,7 @@ class TestMainIntegration:
         assert capsys.readouterr().out.count("Native commands (typed without @) run in") == 2
 
     def test_shell_native_command(self, isolated_cwd, monkeypatch, capsys):
+        monkeypatch.setenv("NATIVE_SHELL", "system")  # "auto" picks PowerShell on Windows
         _feed_inputs(monkeypatch, ["shell:native", "exit"])
         shell.main()
         assert "system shell" in capsys.readouterr().out
