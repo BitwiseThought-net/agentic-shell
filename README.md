@@ -9,11 +9,6 @@
 
 ---
 
-## Straightforward Architecture
-<img width="702" height="555" alt="image" src="https://github.com/user-attachments/assets/5dc3d152-7597-4e9e-ae90-7f6b1dbbba2f" />
-
----
-
 ## ✨ Features
 
 * **Native Shell Fall-Through Engine:** Works just like your native terminal. Any standard command (`ls`, `cd`, `grep`, `docker`) bypasses the AI layer and executes directly in your native shell: Bash/sh on Linux and macOS, **PowerShell on Windows** (or any shell you pick with `NATIVE_SHELL`). See [Windows & PowerShell](#-windows--powershell).
@@ -24,7 +19,12 @@
 
 ---
 
-## 🏗️ Project Architecture
+## Straightforward Architecture
+<img width="702" height="555" alt="image" src="https://github.com/user-attachments/assets/5dc3d152-7597-4e9e-ae90-7f6b1dbbba2f" />
+
+---
+
+## 🏗️ Project Layout
 
 The workspace is cleanly decoupled into discrete configuration and modular execution boundaries:
 
