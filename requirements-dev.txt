@@ -2,3 +2,8 @@ pytest>=8.0
 pytest-mock>=3.14
 pytest-cov>=5.0
 genbadge[tests,coverage]>=1.1.1
+# Optional memory SDKs, installed so CI exercises the real LangGraph store and checks the Zep and
+# Letta adapters against the real SDK signatures (tests for absent packages skip themselves).
+langgraph>=1.0
+zep-cloud>=4.2
+letta-client>=1.12
