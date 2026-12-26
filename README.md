@@ -5,35 +5,46 @@
 
 # 🐚 Agentic Terminal Shell Wrapper
 
-> Stop choosing between a static command line and isolated AI tools. This lightweight shell wrapper (Linux, macOS and Windows) seamlessly blends your native shell (Bash on Linux/macOS, PowerShell on Windows) with autonomous agent teams running on a local Ollama server or a remote LiteLLM proxy, your choice-giving you secure, context-aware AI automation directly inside your terminal, bounded by real system permission engines you control.
+> Stop choosing between a static command line and isolated AI tools. This lightweight shell wrapper (Linux, macOS and Windows) seamlessly blends your native shell (Bash on Linux/macOS, PowerShell on Windows) with autonomous agent teams running on a local Ollama server, a LiteLLM proxy, or a cloud LLM provider (OpenAI, Anthropic, Gemini, Mistral, xAI, OpenRouter, Together, Groq, Fireworks, Azure, Bedrock), with pluggable memory-giving you secure, context-aware AI automation directly inside your terminal, bounded by real system permission engines you control.
 
 ---
 
 ## ✨ Features
 
 * **Native Shell Fall-Through Engine:** Works just like your native terminal. Any standard command (`ls`, `cd`, `grep`, `docker`) bypasses the AI layer and executes directly in your native shell: Bash/sh on Linux and macOS, **PowerShell on Windows** (or any shell you pick with `NATIVE_SHELL`). See [Windows & PowerShell](#-windows--powershell).
-* **Local-first, remote-optional LLM backends:** Run fully local inference with [Ollama](https://ollama.com) (nothing leaves your machine), or point the shell at any local or remote [LiteLLM](https://docs.litellm.ai) proxy. Pure Python standard library, no packages to install.
+* **Drop-in LLM providers:** Run fully local inference with [Ollama](https://ollama.com), or use a LiteLLM proxy or any of 11 cloud providers. Each provider is one file in `plugins/llm/`; add or delete a file and nothing else changes. Each agent can use a different one. The core needs only the Python standard library.
+* **Drop-in memory providers:** Every agent gets its own private memory (action log, prompt refinements, remembered facts) in a backend you choose per agent: files, SQLite, RAM, LangGraph, Mem0, Zep, Letta or Cognee, again one file each in `plugins/agent_memory/`.
+* **Prompt persistence you control:** An agent may refine its own prompt; you decide per agent (and at runtime) whether those updates are saved to its private memory or last only for the session.
 * **Deterministic Sandbox Scoping:** Every agent is strictly containerized to a dedicated filesystem path defined in JSON, neutralizing path traversal or rogue execution behaviors.
 * **Live System Hot-Reloading:** Modify your runtime infrastructure variables (`.env`), add tool permissions, or update agent behaviors (`agents.json`) and refresh them instantly mid-session with `shell:reload`.
 * **Color-Coded Help Subsystem:** Fully externalized documentation module mapping custom commands dynamically without clogging main execution flows.
 
 ---
 
-## Straightforward Architecture
-<img width="702" height="555" alt="image" src="https://github.com/user-attachments/assets/5dc3d152-7597-4e9e-ae90-7f6b1dbbba2f" />
-
----
-
 ## 🏗️ Project Layout
 
-The workspace is cleanly decoupled into discrete configuration and modular execution boundaries:
+The workspace is cleanly decoupled into discrete configuration, core, and drop-in plugin boundaries:
 
 ```text
 ├── .env                  # Infrastructure connection configurations (Ignored by Git)
-├── agents.json           # Agent persona declarations and sandbox boundaries
-├── shell.py              # Main terminal loop, routing core, and permission logic
+├── agents.json           # Agent persona declarations, sandbox boundaries, per-agent llm/memory
+├── shell.py              # Thin launcher (`python shell.py`); all logic lives in agentic_shell/
 ├── help_manager.py       # Dynamic, colorized documentation generator
-├── tests/                # Pytest suite covering shell.py and help_manager.py
+├── agentic_shell/        # The application package
+│   ├── repl.py           #   interactive loop and the shell:* commands
+│   ├── agent.py          #   AgenticAI: prompt building, agent directives, wiring of LLM + memory
+│   ├── sandbox.py        #   tool execution: permissions, path checks, timeouts
+│   ├── team.py           #   agents.json loading and the agent registry
+│   ├── platform_support.py #  Linux/macOS/Windows rules and the native shell (bash/PowerShell)
+│   ├── settings.py       #   .env parsing and setting precedence
+│   ├── netutil.py        #   HTTP client, URL display, secret redaction
+│   ├── plugins.py        #   drop-in plugin discovery
+│   ├── llm/              #   LLM provider factory and contract (base.py)
+│   └── agent_memory/     #   memory provider factory and contract (base.py)
+├── plugins/              # Drop-in providers: add or delete a file, nothing else changes
+│   ├── llm/              #   llm-ollama.py, llm-openai.py, llm-anthropic.py, ...
+│   └── agent_memory/     #   memory-file.py, memory-sqlite.py, memory-mem0.py, ...
+├── tests/                # Pytest suite for the package, the plugins and help_manager.py
 ├── badges/               # Auto-generated coverage/test badges (see Testing below)
 └── workspace/            # Automatic directory containing isolated agent sandboxes
     ├── repo/             # Git Guru target execution workspace
@@ -46,23 +57,38 @@ The workspace is cleanly decoupled into discrete configuration and modular execu
 
 ### 1. Choose your LLM backend
 
-The shell talks to **one** backend at a time. Pick whichever fits; you can switch at any time by editing `.env` and running `shell:reload`.
+The shell uses one **default** backend, and any agent can override it with its own `"llm"` block in `agents.json`. Backends are plugins (`plugins/llm/`); `shell:plugins` lists what is installed. Switch the default at any time by editing `.env` and running `shell:reload`.
 
-| | **Local Ollama** (default) | **LiteLLM proxy** (local or remote) |
-| :--- | :--- | :--- |
-| Where inference runs | Your machine | Wherever your proxy routes to |
-| Data leaves your machine | No | Yes, to the proxy and whatever it routes to |
-| Needs an API key | No | Yes |
-| Selected when | `LITELLM_BASE_URL` is **not** set | `LITELLM_BASE_URL` **is** set |
+| `LLM_PROVIDER` | Service | Where inference runs | Key variable | Model variable (required unless noted) |
+| :--- | :--- | :--- | :--- | :--- |
+| `ollama` | Local [Ollama](https://ollama.com) | Your machine | none | `OLLAMA_MODEL` (default `llama3`) |
+| `litellm` | A [LiteLLM](https://docs.litellm.ai) proxy (local or remote) | Wherever it routes | `LITELLM_API_KEY` | `LITELLM_MODEL` (falls back to `OLLAMA_MODEL`) |
+| `openai` | OpenAI API | Cloud | `OPENAI_API_KEY` | `OPENAI_MODEL` |
+| `anthropic` | Anthropic Messages API | Cloud | `ANTHROPIC_API_KEY` | `ANTHROPIC_MODEL` |
+| `gemini` | Google Gemini API | Cloud | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `GEMINI_MODEL` |
+| `mistral` | Mistral AI (La Plateforme) | Cloud | `MISTRAL_API_KEY` | `MISTRAL_MODEL` |
+| `xai` | xAI API | Cloud | `XAI_API_KEY` | `XAI_MODEL` |
+| `openrouter` | OpenRouter | Cloud router | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` |
+| `together` | Together AI | Cloud | `TOGETHER_API_KEY` | `TOGETHER_MODEL` |
+| `groq` | Groq | Cloud | `GROQ_API_KEY` | `GROQ_MODEL` |
+| `fireworks` | Fireworks AI | Cloud | `FIREWORKS_API_KEY` | `FIREWORKS_MODEL` |
+| `azure` | Azure OpenAI / AI Foundry | Cloud | `AZURE_OPENAI_API_KEY` | `AZURE_OPENAI_DEPLOYMENT` |
+| `bedrock` | Amazon Bedrock | Cloud | `AWS_BEARER_TOKEN_BEDROCK` or AWS keys | `BEDROCK_MODEL_ID` |
+
+If `LLM_PROVIDER` is not set, the default is LiteLLM when `LITELLM_BASE_URL` is set, otherwise local Ollama. Only local Ollama keeps everything on your machine; with any other backend your prompts go to that service (see [Security Boundaries](#️-security-boundaries)).
+
+Cloud providers deliberately have **no default model**: model names change often, so you must name one (for example `OPENAI_MODEL=<a model from your provider's list>`); `shell:llm` tells you if it is missing.
 
 ### 2. File Deployment
-Clone or copy `shell.py`, `help_manager.py`, `agents.json` into a project directory.
+Clone the repository (or copy `shell.py`, `help_manager.py`, `agents.json`, `agentic_shell/` and `plugins/`) into a project directory.
 
 On Linux/macOS, make the shell executable:
 ```bash
 chmod +x shell.py
 ```
 On Windows there is nothing to make executable; start it with `python .\shell.py` (see [Windows & PowerShell](#-windows--powershell)).
+
+Keep the folder layout: `shell.py` needs the `agentic_shell/` package next to it, and the providers live in `plugins/`. Plugin files in `plugins/llm/` and `plugins/agent_memory/` can be deleted individually if you don't want them.
 
 ### 3. Environment Allocation (`.env`)
 
@@ -105,13 +131,46 @@ Use this when you run a [LiteLLM proxy](https://docs.litellm.ai/docs/simple_prox
 
 **A proxy on your own machine or LAN** is configured exactly the same way, for example `LITELLM_BASE_URL=http://localhost:4000`.
 
+#### Option C: a cloud provider
+
+Every cloud provider follows the same pattern. Export the key in the shell that launches the tool (preferred, so it never touches disk) and name a model:
+
+```bash
+export OPENAI_API_KEY='sk-...'
+export OPENAI_MODEL='<model name from your provider>'
+export LLM_PROVIDER=openai        # or put LLM_PROVIDER=openai in .env
+python shell.py
+```
+
+```powershell
+$env:ANTHROPIC_API_KEY = 'sk-ant-...'
+$env:ANTHROPIC_MODEL   = '<model name>'
+$env:LLM_PROVIDER      = 'anthropic'
+python .\shell.py
+```
+
+Each provider reads `<PREFIX>_API_KEY`, `<PREFIX>_MODEL` (the variables in the table above) and the optional `<PREFIX>_BASE_URL`, `<PREFIX>_TIMEOUT`, `<PREFIX>_MAX_TOKENS` and `<PREFIX>_TEMPERATURE` (for example `OPENAI_BASE_URL`, `GROQ_TIMEOUT`). Real environment variables beat `.env`. Details that differ:
+
+* **OpenAI / Mistral / xAI / Groq / Together / Fireworks / OpenRouter / Gemini** speak the OpenAI chat-completions format. `OPENAI_BASE_URL` also lets you point the `openai` provider at any OpenAI-compatible server. OpenRouter accepts `OPENROUTER_SITE_URL` and `OPENROUTER_APP_NAME` for its attribution headers. Gemini uses Google's OpenAI-compatible endpoint.
+* **Anthropic** uses the native Messages API (`x-api-key`); `ANTHROPIC_VERSION` overrides the `anthropic-version` header (default `2023-06-01`).
+* **Azure** needs `AZURE_OPENAI_ENDPOINT` (for example `https://<resource>.openai.azure.com`), `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_DEPLOYMENT`; `AZURE_OPENAI_API_VERSION` defaults to `2024-10-21`.
+* **Bedrock** uses the Converse API with either a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) or AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`) signed with Signature V4 by the shell itself (no boto3). Set `AWS_REGION` and `BEDROCK_MODEL_ID`.
+
+**Per agent:** give one agent a different backend with an `llm` block in `agents.json` (the other agents keep the default):
+
+```json
+{ "name": "reviewer", "allowed_tools": ["git"], "working_directory": "./workspace/repo",
+  "llm": { "provider": "anthropic", "model": "<model name>", "max_tokens": 2000, "api_key_env": "ANTHROPIC_API_KEY" } }
+```
+Options: `provider`, `model`, `base_url`, `timeout`, `max_tokens`, `temperature`, and `api_key_env` (the *name* of the variable that holds the key; keys themselves never go in `agents.json`).
+
 #### Reference: all LLM settings
 
 Each can be set in `.env`; for the `LITELLM_*`, `LLM_PROVIDER` and `OLLAMA_NUM_CTX` settings a real environment variable of the same name takes precedence over `.env`.
 
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
-| `LLM_PROVIDER` | auto | `ollama` or `litellm`. Leave unset to auto-select (LiteLLM if `LITELLM_BASE_URL` is set, else Ollama). Set it to force one backend while keeping both configured. |
+| `LLM_PROVIDER` | auto | Any provider name from the table in step 1 (`shell:plugins` lists them). Leave unset to auto-select (LiteLLM if `LITELLM_BASE_URL` is set, else Ollama). Set it to force one backend while keeping several configured. |
 | `OLLAMA_HOST` / `OLLAMA_PORT` | `localhost` / `11434` | Local Ollama address. |
 | `OLLAMA_MODEL` | `llama3` | Local model. Also the fallback model name for LiteLLM. |
 | `OLLAMA_TIMEOUT` | `120` | Seconds to wait for local Ollama. |
@@ -122,7 +181,8 @@ Each can be set in `.env`; for the `LITELLM_*`, `LLM_PROVIDER` and `OLLAMA_NUM_C
 | `LITELLM_MAX_TOKENS` | `10000` | Maximum reply length. |
 | `OLLAMA_NUM_CTX` | `16384` | Context window requested from Ollama-backed models behind the proxy. |
 | `LITELLM_KEEP_ALIVE` | `30m` | How long Ollama-backed models stay loaded between requests. |
-| `AGENT_MEMORY_DIR` | `memory` | Where agent logs and prompt refinements are stored (relative to `agents.json`). |
+| `AGENT_MEMORY_DIR` | `memory` | Default storage folder of the file/SQLite memory providers (relative to `agents.json`). |
+| `AGENTIC_PLUGIN_DIRS` | none | Extra folders holding `llm/` and `agent_memory/` plugin subfolders, separated by `;` on Windows and `:` elsewhere. `plugins/` is always searched. |
 
 If a proxy rejects the Ollama-only extras (`options`, `keep_alive`) with an HTTP 400, the shell automatically retries once without them, so non-Ollama models work without extra configuration.
 
@@ -141,7 +201,9 @@ custom-shell> shell:llm
 
 | Message | Cause and fix |
 | :--- | :--- |
-| `ERROR_CONFIG: LiteLLM needs both LITELLM_BASE_URL and LITELLM_API_KEY` | One of the two is missing. Set both, then `shell:reload`. |
+| `ERROR_CONFIG: ... needs an API key` / `needs a model name` / `needs a base URL` | A required setting for that provider is missing; the message names the variable. Set it, then `shell:reload`. |
+| `ERROR_CONFIG: Unknown LLM provider 'x'` | No plugin with that name. `shell:plugins` lists the available ones (and any plugin that failed to load). |
+| `ERROR_CONFIG: ... is unavailable: missing pip package` | That provider needs an optional package; the message names it. `pip install` it. |
 | `LITELLM_BASE_URL is invalid ... reserved documentation domain` | The URL still has the `example.com`/`.net`/`.org` placeholder. Put your real proxy address in `LITELLM_BASE_URL` (or `OLLAMA_HOST` for Ollama). |
 | `LITELLM_BASE_URL is invalid ... must start with http:// or https://` | Add the scheme, e.g. `https://litellm.example.com:4000`. |
 | `ERROR_AUTH ... rejected the API key (HTTP 401/403)` | Wrong or expired key, or the key isn't allowed to use that model. |
@@ -179,13 +241,17 @@ Configure your agent permissions and working sandboxes. The shell will automatic
 }
 ```
 
-Optional per-agent settings (the two switches default to `false`):
+All keys besides `name` are optional:
 
 | Key | Effect |
 | :--- | :--- |
+| `role`, `system_prompt`, `allowed_tools`, `working_directory` | The persona, its permissions and its sandbox folder (`allowed_tools` entries are real programs; `"all"` excludes shells and launchers). |
 | `tool_timeout` | Seconds one command may run before it is stopped (default `30`, at most `86400`). Raise it for agents whose tools are slow. |
-| `log_to_memory` | The shell appends one line per tool run to `memory/agent_log/<agent>.md` and reminds the agent of its last few actions on each request. |
-| `self_update_prompt` | The agent may store its own prompt refinements (see **Agent Memory & Self-Updating Prompts** below). |
+| `llm` | This agent's own LLM backend: `"anthropic"` or `{"provider": ..., "model": ..., ...}` (see Option C). Default: the global backend. |
+| `memory` | This agent's private memory: `"sqlite"` or `{"provider": ..., "options": {...}, "log": ..., "recall": ..., "remember": ..., "fallback": ...}`. See **Agent Memory** below. Default: none. |
+| `self_update_prompt` | The agent may store its own prompt refinements (default `false`). |
+| `persist_prompt_updates` | Whether those refinements are saved to the agent's memory (default `true`) or last for the session only. Switchable at runtime with `shell:prompt <agent> persist on|off`. |
+| `log_to_memory` | Older switch: with no `memory` block it enables the file-based action log. Prefer `"memory": {"provider": "file", "log": true}`. |
 
 ---
 
@@ -208,7 +274,7 @@ To summon a specific AI agent instance and drop its execution into its designate
 ```bash
 custom-shell> @git_guru show me the status of this repository
 ```
-*Behind the scenes:* The wrapper maps this to `git_guru`, queries your configured LLM backend (local Ollama or a LiteLLM proxy) using its localized system context, receives the `{ "execute": "git status" }` payload structure, validates path permissions, targets `./workspace/repo`, executes the binary, and prints your output return trace.
+*Behind the scenes:* The wrapper maps this to `git_guru`, queries that agent's LLM backend (its own `llm` setting, else the global default) using its localized system context, receives the `{ "execute": "git status" }` payload structure, validates path permissions, targets `./workspace/repo`, executes the binary, and prints your output return trace.
 
 ### 3. System Utility Control Overrides
 The shell implements custom commands to allow you to configure system interactions dynamically:
@@ -219,8 +285,10 @@ The shell implements custom commands to allow you to configure system interactio
 | `help` | Renders a color-coded, dynamic breakdown of active capabilities and agents. | `help` |
 | `shell:reload` | Hot-reloads memory pointers, refreshes help systems, and updates `.env`/`agents.json` configurations without session loss. | `shell:reload` |
 | `shell:addtool` | Inject an execution permission string dynamically into a running agent session. | `shell:addtool @git_guru docker` |
-| `shell:llm` | Show the active LLM backend (local Ollama or LiteLLM) and test the connection. | `shell:llm` |
-| `shell:prompt` | Show or clear an agent's self-written prompt refinements (agents with `self_update_prompt` only). | `shell:prompt @dev show` / `shell:prompt @dev reset` |
+| `shell:llm` | Show an LLM backend and test the connection (the key is never printed). With an agent name, shows that agent's backend. | `shell:llm` / `shell:llm @reviewer` |
+| `shell:plugins` | List the drop-in LLM and memory providers found in `plugins/` and any plugin that failed to load. | `shell:plugins` |
+| `shell:memory` | Inspect or edit an agent's private memory: `status`, `list [N]`, `search <text>`, `add <text>`, `forget <id>`, `clear yes`. | `shell:memory @dev search staging` |
+| `shell:prompt` | Manage an agent's self-written prompt refinements: `show`, `reset`, `persist on\|off`, `save` (agents with `self_update_prompt` only). | `shell:prompt @dev persist off` |
 | `shell:native` | Show which shell runs commands you type without `@` (and whether it was found). | `shell:native` |
 | `exit` / `quit` | Closes the custom wrapper runtime cleanly and returns control to native system terminals. | `exit` |
 
@@ -283,26 +351,114 @@ Agents never use a shell (see [Security Boundaries](#️-security-boundaries)), 
 
 ---
 
-## 🧠 Agent Memory & Self-Updating Prompts
+## 🧠 Agent Memory
 
-Both features are opt-in per agent in `agents.json` and store their files under `AGENT_MEMORY_DIR` (default `memory/`, next to `agents.json`).
+Each agent can have its own private memory. You choose the backend **per agent** in `agents.json`; backends are drop-in plugins (`plugins/agent_memory/`), so supporting a new one never touches the rest of the code. One provider instance is created per agent and bound to that agent's name: **an agent can never read, change or delete another agent's data**, even when several agents share one database or store (the shared contract tests enforce this for every storage backend).
 
-**Action log (`log_to_memory`).** Every command an agent attempts — including denied and blocked ones — is appended to `memory/agent_log/<agent>.md` by the shell itself, not by the model:
+A memory holds up to three kinds of data:
 
-```text
-- 2026-12-20T14:41:11 | tool | `ls` | ok | 83 chars | request: "list files"
-- 2026-12-20T14:41:11 | prompt_update | 42 chars | request: "optimize yourself"
+| Kind | What it is | Used for |
+| :--- | :--- | :--- |
+| **Action log** | One line per command the agent attempted (command, outcome, output *size*, your request; **never the output itself**). | The last few entries are shown to the agent on each request so it can review its own work. |
+| **Prompt refinements** | The agent's own prompt additions, with their full version history. | See *Self-updating prompts* below. |
+| **Facts** | Things the agent (or you) chose to remember. | The most relevant ones are shown to the agent on each request. |
+
+### Choosing a memory provider
+
+| `provider` | Install | Where the data lives | Holds | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `file` | nothing | Markdown/JSON files under `AGENT_MEMORY_DIR` (default `memory/`) | log, prompt, facts | Fully tested. Same file layout as earlier versions. |
+| `sqlite` | nothing | One SQLite file shared by all agents (rows isolated by agent) | log, prompt, facts | Fully tested. |
+| `ram` | nothing | This process only (gone on exit or `shell:reload`) | log, prompt, facts | Fully tested. |
+| `langgraph` | `pip install langgraph` | Any [LangGraph store](https://docs.langchain.com/oss/python/langgraph/add-memory): in-process by default, or your persistent store via `store_factory` | log, prompt, facts | Tested against the real library. |
+| `mem0` | `pip install mem0ai` | [Mem0](https://docs.mem0.ai), self-hosted or platform | facts | Calls verified against the real SDK's signatures; not run against a live Mem0. |
+| `zep` | `pip install zep-cloud` | [Zep](https://help.getzep.com): one knowledge graph per agent | facts | Calls verified against the real SDK's signatures; not run against a live Zep. |
+| `letta` | `pip install letta-client` | [Letta](https://www.letta.com) archival memory: one Letta agent per agent | facts | Calls verified against the real SDK's signatures; not run against a live Letta. |
+| `cognee` | `pip install cognee` | [Cognee](https://www.cognee.ai): one dataset per agent | facts (remember, recall, clear only) | Experimental; calls verified against the real SDK's signatures; needs Cognee's own LLM keys. |
+
+Providers that hold only **facts** (semantic services extract and summarise rather than keep exact logs) are automatically paired with a **fallback** provider (default `file`) for the action log and prompt refinements, so everything still works. Set `"fallback": "none"` to turn those two off instead, or name another provider (with `"fallback_options"`).
+
+### Configuring an agent's memory
+
+```json
+{ "name": "dev", "allowed_tools": ["git"], "working_directory": "./",
+  "self_update_prompt": true,
+  "memory": {
+    "provider": "sqlite",
+    "options": { "path": "memory/agents.db" },
+    "log": true,
+    "recall": 5,
+    "remember": true
+  } }
 ```
 
-Only the command, outcome (`ok`, `exit_N`, `permission_denied`, `path_blocked`, `operator_blocked`, `timeout`, ...), output *size* and your request are recorded. **Command output is never logged**, so secrets an agent happens to read don't end up in a file you might commit. The last five entries are shown to the agent on each request so it can review its own recent changes.
+| `memory` key | Meaning | Default |
+| :--- | :--- | :--- |
+| `provider` | A provider name from the table above (or your own plugin). A bare string such as `"memory": "sqlite"` works too. | required |
+| `options` | Provider-specific settings (for example `dir`, `path`, `api_key_env`, `store_factory`); see the comment at the top of each `plugins/agent_memory/memory-*.py`. | `{}` |
+| `log` | Record the action log. | `false` (or the older `log_to_memory` value) |
+| `recall` | How many relevant facts to show the agent on each request (`0` = none). | `0` |
+| `remember` | Let the agent store facts by replying `{"remember": "<text>"}` (one fact at most 4000 characters). | `false` |
+| `fallback`, `fallback_options` | Provider for what a facts-only provider cannot hold (see above). | `file` |
 
-**Self-updating prompt (`self_update_prompt`).** The agent may reply `{"update_prompt": "<text>"}` to store a short *refinement* (max 1500 characters). Guard rails:
+If a provider cannot start (unknown name, missing package, unreachable service) the shell says why, runs that agent **without memory**, and keeps going; `shell:memory <agent>` shows the reason.
 
-* Your `system_prompt` in `agents.json` is never modified. The refinement is saved separately in `memory/agent_prompts/<agent>.json` and shown to the agent *below* the original, labelled as unable to override it.
-* A new refinement **replaces** the previous one; every version is kept in the file's `history` so you can audit or roll back by hand.
+### Self-updating prompts, and whether to persist them
+
+With `"self_update_prompt": true` the agent may reply `{"update_prompt": "<text>"}` to store a short *refinement* (max 1500 characters) of how it works. Guard rails:
+
+* Your `system_prompt` is never modified. The refinement is shown to the agent *below* it, labelled as unable to override it.
+* A new refinement **replaces** the previous one; every saved version is kept in the agent's memory history for audit.
 * It cannot change permissions: `allowed_tools`, the sandbox and the path checks are enforced in code, not by the prompt.
-* Inspect with `shell:prompt @agent`, wipe with `shell:prompt @agent reset`. Refinements persist across `shell:reload` and restarts.
-* Treat the memory folder as agent-writable data: review the refinement file before trusting it, and note that an agent with broad tools (like `dev` with `"all"`) can also edit these files directly.
+* The refinement belongs to that agent alone: it is stored in that agent's private memory and never appears in another agent's prompt.
+
+**You decide whether updates are kept.** `"persist_prompt_updates": true` (the default) saves each update to the agent's memory, so it survives `shell:reload` and restarts. With `false`, updates apply for the current session only and are gone on reload or exit. The agent is told which mode it is in. You can change this at any time:
+
+| Command | Effect |
+| :--- | :--- |
+| `shell:prompt @dev` | Show the refinement, the mode, and how many versions are saved. |
+| `shell:prompt @dev persist off` | From now on keep updates for this session only. (`persist on` saves them again.) |
+| `shell:prompt @dev save` | Save the current session-only refinement to memory now. |
+| `shell:prompt @dev reset` | Clear the refinement (the history is kept). |
+
+### Looking after an agent's memory
+
+`shell:memory @dev` shows the provider, its health and settings; `list [N]`, `search <text>`, `add <text>`, `forget <id>` and `clear yes` manage the facts (`clear` wipes everything that agent has stored: log, prompt history and facts, and nothing of any other agent). The memory folder is plain data an agent with broad tools may be able to edit directly, so review it before trusting it.
+
+---
+
+## 🔌 Plugins: add your own LLM or memory provider
+
+Providers are single files. Drop a `.py` file into `plugins/llm/` or `plugins/agent_memory/` and it is available (to `LLM_PROVIDER`, to an agent's `"llm"` / `"memory"` block, and to `shell:plugins`) after `shell:reload`; delete the file and it is gone. Nothing else in the project changes. Files are loaded by path, so names like `memory-mem0.py` work. Extra folders can be added with `AGENTIC_PLUGIN_DIRS`. A plugin that fails to load is reported by `shell:plugins` and never stops the shell.
+
+**An LLM provider** for any OpenAI-compatible service is a dozen lines (see `plugins/llm/llm-openai.py`):
+
+```python
+from agentic_shell.llm.base import OpenAICompatibleProvider
+
+class AcmeProvider(OpenAICompatibleProvider):
+    name = "acme"                       # what LLM_PROVIDER and agents.json use
+    label = "Acme AI"
+    description = "Acme AI cloud"
+    default_base_url = "https://api.acme.test/v1"
+    base_url_key = "ACME_BASE_URL"
+    api_key_keys = ("ACME_API_KEY",)
+    model_key = "ACME_MODEL"
+```
+
+A service with its own wire format subclasses `LLMProvider` and implements `complete(system_prompt, user_prompt)`, returning the reply text or a string starting with `ERROR_CONFIG`, `ERROR_AUTH`, `ERROR_HTTP`, `ERROR_TIMEOUT` or `ERROR_CONNECTION_FAILED` (see `llm-anthropic.py` and `llm-bedrock.py`).
+
+**A memory provider** subclasses `MemoryProvider`, sets `name` and `capabilities` (any of `events`, `prompt`, `facts`), and implements the contract in `agentic_shell/memory/base.py`: `remember`, `recall`, `list_memories`, `get_memory`, `update_memory`, `forget`, `clear` (plus `append_event`/`recent_events` and `load_prompt`/`save_prompt`/`prompt_history` if it declares those groups). Rules every provider follows:
+
+* Keep each agent's data completely separate (everything is keyed by `self.agent`).
+* Import optional packages **inside** `setup()` and list them in `requires`, so listing plugins works without them.
+* `clear()` deletes only this agent's data.
+
+The shared tests in `tests/test_memory_providers.py` run the same behavioural checks (including cross-agent isolation) against every storage backend; add your provider's name there to verify it.
+
+The memory plugin folder is called `agent_memory` (not `memory`) on purpose: a `memory/` entry in `.gitignore` (the default runtime-data folder) would otherwise hide the source code from git.
+
+**Trust:** plugin files are executed as ordinary Python. Only put code you trust in a plugin folder, as with any other source file in the project.
 
 ---
 
@@ -311,8 +467,10 @@ Only the command, outcome (`ok`, `exit_N`, `permission_denied`, `path_blocked`, 
 * **No shell for agents:** an agent's `{"execute": "..."}` command is parsed into an argument list and run directly (never through `bash -c`). Chaining (`&&`, `;`), pipes, redirection and substitution (`$(...)`, backticks) are refused with a `Shell Operator Blocked` message; quoted text such as `git commit -m "a | b"` is fine. One command per agent turn.
 * **Path Traversal Blocker:** every argument (including values inside options like `--git-dir=../x` or `-C..`) is resolved to its real path, symlinks included. Anything that lands outside the agent's `working_directory` — `..` escapes, absolute paths like `/etc`, `~` — is halted with `Path Violation Blocked`. Tools must be invoked by bare name (`git`, not `/usr/bin/git`).
 * **Whitelisted Command Enforcement:** only binaries listed in `allowed_tools` run, and each must exist on the system (`shutil.which`). The `"all"` wildcard does **not** cover shells and launchers (`bash`, `sh`, `env`, `sudo`, `xargs`, `timeout`, ...); grant those explicitly by name if you really want them.
-* **Remote backends see your data:** with LiteLLM, every prompt (your messages, agent instructions and recent action log lines) goes to the proxy and on to whichever provider it routes to. Use local Ollama for anything confidential. Always use `https://` for remote proxies; the shell sends the API key as a bearer token and never prints or logs it (error text is redacted).
-* **Protect the API key:** prefer exporting `LITELLM_API_KEY` over storing it in `.env`. An agent with broad tools (e.g. `"all"` in a workspace containing `.env`) can read that file, so give agents narrow `allowed_tools` and a dedicated `working_directory`.
+* **Remote services see your data:** with any backend except local Ollama, every prompt (your messages, agent instructions, recent action-log lines and any recalled facts) goes to that service. The same goes for a hosted memory provider (Mem0, Zep, Letta, Cognee): whatever an agent remembers or logs there is stored by that service. Use local Ollama and the `file`/`sqlite` memory for anything confidential. Always use `https://`; keys are sent as bearer tokens (or signed, for Bedrock) and are never printed or logged, and error text from every provider is redacted of all of its secrets.
+* **Plugins run code:** files in `plugins/` (and `AGENTIC_PLUGIN_DIRS`) are executed. Only add providers you trust.
+* **Memory isolation:** every memory provider is keyed to its agent, so agents cannot see each other's log, prompt or facts, and a prompt refinement can never be applied to another agent. Command *output* is never stored.
+* **Protect the API keys:** prefer exporting provider keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, ...) over storing them in `.env`; `agents.json` only ever names a variable (`api_key_env`), never holds a key. An agent with broad tools (e.g. `"all"` in a workspace containing `.env`) can read that file, so give agents narrow `allowed_tools` and a dedicated `working_directory`.
 * **Windows:** program names are matched case-insensitively without `.exe`; only `.exe`/`.com` programs run; launchers such as `cmd`, `powershell`, `pwsh` and `wsl` are excluded from `"all"`; and the file that runs is the exact path the shell resolved and checked. Details in [Windows & PowerShell](#-windows--powershell).
 * **Know the limits:** this is a path-and-permission guard, not OS-level isolation. A tool you allow can still do whatever *it* can do — `"all"` includes interpreters such as `python`, and `git` can run hooks or aliases. Grant the narrowest `allowed_tools` list you can, and use a container or VM for untrusted workloads. Commands you type yourself (no `@`) run in native Bash with your full privileges.
 
@@ -325,14 +483,15 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-This runs the full suite in `tests/` against `shell.py` and `help_manager.py`.
+This runs the full suite in `tests/` against the `agentic_shell` package, the providers in `plugins/` and `help_manager.py`. `requirements-dev.txt` also installs LangGraph, Zep and Letta so the real LangGraph store is exercised and the Zep/Letta adapters' calls are checked against the real SDK signatures; tests for packages that are not installed skip themselves (`pip install mem0ai cognee` adds those two checks).
 
 The suite never relies on outside servers. An autouse fixture in `tests/conftest.py` makes any test that resolves or connects to a non-loopback host fail immediately; tests talk only to their own fake servers on `127.0.0.1`. Fake hostnames use the reserved `.test` TLD (RFC 2606), and `tests/test_network_policy.py` fails if an `example.com`/`.net`/`.org` host appears in a test.
 To reproduce the coverage report and badges shown above locally:
 
 ```bash
 pytest -q \
-  --cov=shell \
+  --cov=agentic_shell \
+  --cov=plugins \
   --cov=help_manager \
   --cov-report=term-missing \
   --cov-report=xml:coverage.xml \

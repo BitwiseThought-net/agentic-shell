@@ -1,7 +1,7 @@
 """
 Platform support: Windows-aware parsing/permissions, and PowerShell (or bash/system) as the
 native shell. Windows logic is exercised everywhere by simulating the platform
-(`shell.IS_WINDOWS`); the PowerShell integration tests run a real `pwsh` and skip if absent.
+(`ps.IS_WINDOWS`); the PowerShell integration tests run a real `pwsh` and skip if absent.
 """
 import base64
 import os
@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-import shell
+from agentic_shell import agent as agent_mod, platform_support as ps, repl, settings
 from test_shell_main import _feed_inputs
 from _markers import requires_posix
 
@@ -21,48 +21,48 @@ needs_pwsh = pytest.mark.skipif(PWSH is None, reason="PowerShell 7 (pwsh) is not
 
 @pytest.fixture
 def windows(monkeypatch):
-    """Pretend to be Windows for logic that consults shell.IS_WINDOWS."""
-    monkeypatch.setattr(shell, "IS_WINDOWS", True)
+    """Pretend to be Windows for logic that consults ps.IS_WINDOWS."""
+    monkeypatch.setattr(ps, "IS_WINDOWS", True)
 
 
 @pytest.fixture
 def win_agent(tmp_path, windows):
     def _make(tools=("git",)):
-        return shell.AgenticAI("a", "r", "SYS", list(tools), str(tmp_path / "ws"))
+        return agent_mod.AgenticAI("a", "r", "SYS", list(tools), str(tmp_path / "ws"))
     return _make
 
 
 class TestWindowsTokenizer:
     def test_backslashes_in_paths_survive(self):
-        argv, ops = shell._tokenize_command(r"git -C C:\work\repo status", windows=True)
+        argv, ops = ps.tokenize_command(r"git -C C:\work\repo status", windows=True)
         assert argv == ["git", "-C", r"C:\work\repo", "status"] and not ops
 
     def test_posix_mode_still_treats_backslash_as_escape(self):
-        argv, _ = shell._tokenize_command(r"git -C C:\work\repo status", windows=False)
+        argv, _ = ps.tokenize_command(r"git -C C:\work\repo status", windows=False)
         assert argv[2] == "C:workrepo"  # documents why Windows needs its own mode
 
     def test_quoted_path_with_spaces(self):
-        argv, _ = shell._tokenize_command(r'"C:\Program Files\App\x.txt" "two words"', windows=True)
+        argv, _ = ps.tokenize_command(r'"C:\Program Files\App\x.txt" "two words"', windows=True)
         assert argv == [r"C:\Program Files\App\x.txt", "two words"]
 
     def test_quotes_inside_a_word_are_removed(self):
-        argv, _ = shell._tokenize_command('git commit --message="fix: a b" -m \'x y\'', windows=True)
+        argv, _ = ps.tokenize_command('git commit --message="fix: a b" -m \'x y\'', windows=True)
         assert argv == ["git", "commit", "--message=fix: a b", "-m", "x y"]
 
     @pytest.mark.parametrize("cmd", ["git status && calc", "dir | more", "a ; b", "x > out.txt", "x `y`", "x $(y)"])
     def test_operators_detected(self, cmd):
-        assert shell._tokenize_command(cmd, windows=True)[1] is True
+        assert ps.tokenize_command(cmd, windows=True)[1] is True
 
     @pytest.mark.parametrize("cmd", ['echo "a && b"', 'echo ";"', "echo 'a | b'", r'git log --format="%h | %s"'])
     def test_quoted_operator_lookalikes_are_plain_text(self, cmd):
-        assert shell._tokenize_command(cmd, windows=True)[1] is False
+        assert ps.tokenize_command(cmd, windows=True)[1] is False
 
     def test_unbalanced_quote_raises(self):
         with pytest.raises(ValueError):
-            shell._tokenize_command('echo "oops', windows=True)
+            ps.tokenize_command('echo "oops', windows=True)
 
     def test_default_follows_platform_flag(self, windows):
-        assert shell._tokenize_command(r"a C:\x")[0] == ["a", r"C:\x"]
+        assert ps.tokenize_command(r"a C:\x")[0] == ["a", r"C:\x"]
 
     @pytest.mark.parametrize("cmd,expected", [
         ('a"b c"d', ["ab cd"]),
@@ -74,54 +74,54 @@ class TestWindowsTokenizer:
         ("echo 'it\"s'", ['echo', 'it"s']),
     ])
     def test_splitter_edge_cases(self, cmd, expected):
-        argv, ops = shell._tokenize_command(cmd, windows=True)
+        argv, ops = ps.tokenize_command(cmd, windows=True)
         assert argv == expected and ops is False
 
     def test_dollar_paren_and_backtick_and_ampersand_flag_operators_only_when_unquoted(self):
-        assert shell._tokenize_command("x $(y)", windows=True)[1] is True
-        assert shell._tokenize_command("x `y`", windows=True)[1] is True
-        assert shell._tokenize_command("a&b", windows=True)[1] is True
-        assert shell._tokenize_command('x "$(y) `z` & ;"', windows=True)[1] is False
-        assert shell._tokenize_command("price $5 and $x", windows=True)[1] is False
+        assert ps.tokenize_command("x $(y)", windows=True)[1] is True
+        assert ps.tokenize_command("x `y`", windows=True)[1] is True
+        assert ps.tokenize_command("a&b", windows=True)[1] is True
+        assert ps.tokenize_command('x "$(y) `z` & ;"', windows=True)[1] is False
+        assert ps.tokenize_command("price $5 and $x", windows=True)[1] is False
 
     def test_hash_is_not_a_comment_on_windows(self):
-        assert shell._tokenize_command("git log #12", windows=True)[0] == ["git", "log", "#12"]
+        assert ps.tokenize_command("git log #12", windows=True)[0] == ["git", "log", "#12"]
 
 
 class TestProgramNames:
     @pytest.mark.parametrize("raw,canon", [("GIT.EXE", "git"), ("git.cmd", "git"), ("Git", "git"),
                                            ("tool.bat", "tool"), ("a.ps1", "a"), ("foo.bar", "foo.bar")])
     def test_windows_canonical(self, raw, canon):
-        assert shell._canonical_binary(raw, windows=True) == canon
+        assert ps.canonical_binary(raw, windows=True) == canon
 
     def test_posix_names_are_untouched(self):
-        assert shell._canonical_binary("Git.EXE", windows=False) == "Git.EXE"
+        assert ps.canonical_binary("Git.EXE", windows=False) == "Git.EXE"
 
     @pytest.mark.parametrize("name", ["cmd.exe", "CMD", "PowerShell.EXE", "pwsh", "bash.exe", "wsl", "mshta.exe",
                                       "rundll32", "cscript.exe", "regsvr32"])
     def test_windows_launchers(self, name):
-        assert shell._is_launcher(name, windows=True)
+        assert ps.is_launcher(name, windows=True)
 
     def test_normal_programs_are_not_launchers(self):
-        assert not shell._is_launcher("git.exe", windows=True)
-        assert not shell._is_launcher("python", windows=True)
+        assert not ps.is_launcher("git.exe", windows=True)
+        assert not ps.is_launcher("python", windows=True)
 
     def test_powershell_is_a_launcher_on_every_platform(self):
-        assert shell._is_launcher("pwsh", windows=False) and shell._is_launcher("powershell", windows=False)
-        assert shell._is_launcher("bash", windows=False)
+        assert ps.is_launcher("pwsh", windows=False) and ps.is_launcher("powershell", windows=False)
+        assert ps.is_launcher("bash", windows=False)
 
     def test_windows_only_launchers_do_not_affect_posix(self):
-        assert not shell._is_launcher("cmd", windows=False)
+        assert not ps.is_launcher("cmd", windows=False)
 
     @pytest.mark.parametrize("name", [r"C:\Windows\System32\cmd.exe", r"..\evil.exe", r"\\server\share\x.exe",
                                       "C:cmd.exe", "./x", "a/b"])
     def test_path_parts_detected_on_windows(self, name):
-        assert shell._has_path_part(name, windows=True)
+        assert ps.has_path_part(name, windows=True)
 
     def test_backslash_alone_is_not_a_path_on_posix(self):
-        assert not shell._has_path_part(r"a\b", windows=False)
-        assert shell._has_path_part("a/b", windows=False)
-        assert not shell._has_path_part("git.exe", windows=True)
+        assert not ps.has_path_part(r"a\b", windows=False)
+        assert ps.has_path_part("a/b", windows=False)
+        assert not ps.has_path_part("git.exe", windows=True)
 
 
 class TestWindowsAgentExecution:
@@ -132,7 +132,7 @@ class TestWindowsAgentExecution:
         class Done:
             returncode, stdout, stderr = 0, "done\n", ""
 
-        monkeypatch.setattr(shell.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)) or Done())
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append((argv, kw)) or Done())
         return calls
 
     def _which(self, monkeypatch, mapping):
@@ -140,7 +140,7 @@ class TestWindowsAgentExecution:
         bindir = os.path.join(str(self._root), "bin")
         resolved = {k: os.path.join(bindir, v) for k, v in mapping.items()}
         self.resolved = resolved
-        monkeypatch.setattr(shell.shutil, "which", lambda name, *a, **k: resolved.get(name.lower()))
+        monkeypatch.setattr(shutil, "which", lambda name, *a, **k: resolved.get(name.lower()))
 
     @pytest.fixture(autouse=True)
     def _bindir(self, tmp_path):
@@ -210,182 +210,182 @@ class TestWindowsAgentExecution:
 
     def test_posix_path_is_unchanged_by_all_of_this(self, tmp_path, monkeypatch):
         """Off Windows the original behaviour holds: bare argv[0], no extension rules."""
-        monkeypatch.setattr(shell, "IS_WINDOWS", False)
+        monkeypatch.setattr(ps, "IS_WINDOWS", False)
         seen = []
 
         class Done:
             returncode, stdout, stderr = 0, "ok\n", ""
 
-        monkeypatch.setattr(shell.subprocess, "run", lambda argv, **kw: seen.append(argv) or Done())
-        agent = shell.AgenticAI("a", "r", "S", ["echo"], str(tmp_path / "ws"))
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kw: seen.append(argv) or Done())
+        agent = agent_mod.AgenticAI("a", "r", "S", ["echo"], str(tmp_path / "ws"))
         agent.execute_system_tool("echo hi")
         assert seen == [["echo", "hi"]]
 
     @requires_posix  # asserts POSIX case-sensitivity first, then simulates Windows
     def test_containment_compare_ignores_case_like_windows(self, tmp_path, monkeypatch):
-        agent = shell.AgenticAI("a", "r", "S", ["echo"], str(tmp_path / "WS"))
-        assert agent._escapes_workspace("../ws/file.txt") is True  # POSIX: different directory
-        monkeypatch.setattr(shell.os.path, "normcase", lambda p: p.lower())  # what Windows does
-        assert agent._escapes_workspace("../ws/file.txt") is False
-        assert agent._escapes_workspace("../elsewhere/file.txt") is True
+        agent = agent_mod.AgenticAI("a", "r", "S", ["echo"], str(tmp_path / "WS"))
+        assert agent.runner._escapes_workspace("../ws/file.txt") is True  # POSIX: different directory
+        monkeypatch.setattr(os.path, "normcase", lambda p: p.lower())  # what Windows does
+        assert agent.runner._escapes_workspace("../ws/file.txt") is False
+        assert agent.runner._escapes_workspace("../elsewhere/file.txt") is True
 
 
 class TestNativeShellSelection:
     def _set(self, monkeypatch, windows, found, env=None, dotenv=None):
-        monkeypatch.setattr(shell, "IS_WINDOWS", windows)
-        monkeypatch.setattr(shell.shutil, "which", lambda n, *a, **k: found.get(n))
+        monkeypatch.setattr(ps, "IS_WINDOWS", windows)
+        monkeypatch.setattr(shutil, "which", lambda n, *a, **k: found.get(n))
         if env:
             monkeypatch.setenv("NATIVE_SHELL", env)
         if dotenv:
-            shell.ENV_CONFIG["NATIVE_SHELL"] = dotenv
+            settings.ENV_CONFIG["NATIVE_SHELL"] = dotenv
 
     def test_posix_auto_is_the_system_shell_as_before(self, monkeypatch):
         self._set(monkeypatch, False, {"pwsh": "/usr/bin/pwsh"})
-        assert shell.resolve_native_shell()["kind"] == "system"
+        assert ps.resolve_native_shell()["kind"] == "system"
 
     def test_windows_auto_prefers_pwsh_then_powershell_then_system(self, monkeypatch):
         self._set(monkeypatch, True, {"pwsh": r"C:\PS7\pwsh.exe", "powershell": r"C:\WP\powershell.exe"})
-        assert shell.resolve_native_shell()["kind"] == "pwsh"
+        assert ps.resolve_native_shell()["kind"] == "pwsh"
         self._set(monkeypatch, True, {"powershell": r"C:\WP\powershell.exe"})
-        assert shell.resolve_native_shell()["kind"] == "powershell"
+        assert ps.resolve_native_shell()["kind"] == "powershell"
         self._set(monkeypatch, True, {})
-        assert shell.resolve_native_shell()["kind"] == "system"
+        assert ps.resolve_native_shell()["kind"] == "system"
 
     def test_explicit_choices(self, monkeypatch):
         self._set(monkeypatch, False, {"pwsh": "/p/pwsh", "bash": "/b/bash"}, dotenv="pwsh")
-        cfg = shell.resolve_native_shell()
+        cfg = ps.resolve_native_shell()
         assert (cfg["kind"], cfg["path"]) == ("pwsh", "/p/pwsh")
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "bash"
-        assert shell.resolve_native_shell()["kind"] == "bash"
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "system"
-        assert shell.resolve_native_shell()["kind"] == "system"
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "bash"
+        assert ps.resolve_native_shell()["kind"] == "bash"
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "system"
+        assert ps.resolve_native_shell()["kind"] == "system"
 
     def test_missing_shell_is_an_error_not_a_silent_fallback(self, monkeypatch):
         self._set(monkeypatch, False, {}, dotenv="pwsh")
-        cfg = shell.resolve_native_shell()
+        cfg = ps.resolve_native_shell()
         assert cfg["kind"] is None and "pwsh" in cfg["error"] and "not found" in cfg["error"]
 
     def test_unknown_value_falls_back_to_auto_with_a_note(self, monkeypatch):
         self._set(monkeypatch, False, {}, dotenv="zsh")
-        cfg = shell.resolve_native_shell()
+        cfg = ps.resolve_native_shell()
         assert cfg["kind"] == "system" and "Unknown NATIVE_SHELL 'zsh'" in cfg["note"]
 
     def test_real_environment_beats_dotenv_and_is_case_insensitive(self, monkeypatch):
         self._set(monkeypatch, False, {"pwsh": "/p/pwsh", "bash": "/b/bash"}, env=" PWSH ", dotenv="bash")
-        assert shell.resolve_native_shell()["kind"] == "pwsh"
+        assert ps.resolve_native_shell()["kind"] == "pwsh"
 
     def test_blank_setting_means_auto(self, monkeypatch):
         self._set(monkeypatch, False, {}, dotenv="  ")
-        assert shell.resolve_native_shell()["kind"] == "system"
+        assert ps.resolve_native_shell()["kind"] == "system"
 
 
 class TestNativeShellExecution:
     def test_powershell_argv_is_encoded_so_quoting_cannot_break_it(self):
         script = '''Write-Output "He said 'hi' & $x | `n ; (ok)" ; "ünï ✓"'''
-        argv = shell.native_shell_argv("pwsh", "/p/pwsh", script)
+        argv = ps.native_shell_argv("pwsh", "/p/pwsh", script)
         assert argv[:4] == ["/p/pwsh", "-NoLogo", "-NoProfile", "-EncodedCommand"]
         assert base64.b64decode(argv[4]).decode("utf-16-le") == script
         assert len(argv) == 5
 
     def test_windows_powershell_uses_the_same_flags(self):
-        argv = shell.native_shell_argv("powershell", r"C:\w\powershell.exe", "dir")
+        argv = ps.native_shell_argv("powershell", r"C:\w\powershell.exe", "dir")
         assert argv[1:4] == ["-NoLogo", "-NoProfile", "-EncodedCommand"]
 
     def test_bash_argv(self):
-        assert shell.native_shell_argv("bash", "/b/bash", "echo $HOME") == ["/b/bash", "-c", "echo $HOME"]
+        assert ps.native_shell_argv("bash", "/b/bash", "echo $HOME") == ["/b/bash", "-c", "echo $HOME"]
 
     def test_system_shell_path_is_exactly_the_old_behaviour(self, monkeypatch):
         monkeypatch.setenv("NATIVE_SHELL", "system")  # "auto" picks PowerShell on Windows
         calls = []
-        monkeypatch.setattr(shell.subprocess, "run", lambda *a, **k: calls.append((a, k)))
-        shell.run_native_command("echo hi")
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append((a, k)))
+        ps.run_native_command("echo hi")
         assert calls == [(("echo hi",), {"shell": True})]
 
     def test_powershell_path_runs_the_encoded_argv_without_a_shell(self, monkeypatch):
-        monkeypatch.setattr(shell, "IS_WINDOWS", False)
-        monkeypatch.setattr(shell.shutil, "which", lambda n, *a, **k: "/p/pwsh" if n == "pwsh" else None)
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "pwsh"
+        monkeypatch.setattr(ps, "IS_WINDOWS", False)
+        monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/p/pwsh" if n == "pwsh" else None)
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "pwsh"
         calls = []
-        monkeypatch.setattr(shell.subprocess, "run", lambda *a, **k: calls.append((a, k)))
-        shell.run_native_command("Get-Date")
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append((a, k)))
+        ps.run_native_command("Get-Date")
         (argv,), kw = calls[0]
         assert argv[0] == "/p/pwsh" and "shell" not in kw
         assert base64.b64decode(argv[-1]).decode("utf-16-le") == "Get-Date"
 
     def test_missing_shell_prints_an_error_and_runs_nothing(self, monkeypatch, capsys):
-        monkeypatch.setattr(shell.shutil, "which", lambda *a, **k: None)
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "pwsh"
-        monkeypatch.setattr(shell.subprocess, "run", lambda *a, **k: pytest.fail("must not run"))
-        shell.run_native_command("Get-Date")
+        monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "pwsh"
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("must not run"))
+        ps.run_native_command("Get-Date")
         assert "was not found on PATH" in capsys.readouterr().err
 
     def test_status_lines(self, monkeypatch):
-        monkeypatch.setattr(shell, "IS_WINDOWS", True)
-        monkeypatch.setattr(shell.shutil, "which", lambda n, *a, **k: r"C:\PS7\pwsh.exe" if n == "pwsh" else None)
-        text = "\n".join(shell.native_shell_status_lines())
+        monkeypatch.setattr(ps, "IS_WINDOWS", True)
+        monkeypatch.setattr(shutil, "which", lambda n, *a, **k: r"C:\PS7\pwsh.exe" if n == "pwsh" else None)
+        text = "\n".join(ps.native_shell_status_lines())
         assert "PowerShell 7+" in text and r"C:\PS7\pwsh.exe" in text
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "weird"
-        assert "Unknown NATIVE_SHELL" in "\n".join(shell.native_shell_status_lines())
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "bash"
-        monkeypatch.setattr(shell.shutil, "which", lambda *a, **k: None)
-        assert "❌" in "\n".join(shell.native_shell_status_lines())
-        shell.ENV_CONFIG["NATIVE_SHELL"] = "system"
-        assert "system shell" in "\n".join(shell.native_shell_status_lines())
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "weird"
+        assert "Unknown NATIVE_SHELL" in "\n".join(ps.native_shell_status_lines())
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "bash"
+        monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+        assert "❌" in "\n".join(ps.native_shell_status_lines())
+        settings.ENV_CONFIG["NATIVE_SHELL"] = "system"
+        assert "system shell" in "\n".join(ps.native_shell_status_lines())
 
 
 class TestMainIntegration:
     def test_no_banner_for_the_default_system_shell(self, isolated_cwd, monkeypatch, capsys):
-        monkeypatch.setattr(shell, "IS_WINDOWS", False)
+        monkeypatch.setattr(ps, "IS_WINDOWS", False)
         _feed_inputs(monkeypatch, ["exit"])
-        shell.main()
+        repl.main()
         assert "Native commands" not in capsys.readouterr().out
 
     def test_banner_shown_at_startup_and_on_reload_when_not_system(self, isolated_cwd, monkeypatch, capsys):
         (isolated_cwd / ".env").write_text("NATIVE_SHELL=pwsh\n")
-        monkeypatch.setattr(shell.shutil, "which", lambda n, *a, **k: "/p/pwsh" if n == "pwsh" else None)
+        monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/p/pwsh" if n == "pwsh" else None)
         _feed_inputs(monkeypatch, ["shell:reload", "exit"])
-        shell.main()
+        repl.main()
         assert capsys.readouterr().out.count("Native commands (typed without @) run in") == 2
 
     def test_shell_native_command(self, isolated_cwd, monkeypatch, capsys):
         monkeypatch.setenv("NATIVE_SHELL", "system")  # "auto" picks PowerShell on Windows
         _feed_inputs(monkeypatch, ["shell:native", "exit"])
-        shell.main()
+        repl.main()
         assert "system shell" in capsys.readouterr().out
 
     def test_typed_commands_go_through_run_native_command(self, isolated_cwd, monkeypatch):
         seen = []
-        monkeypatch.setattr(shell, "run_native_command", seen.append)
+        monkeypatch.setattr(ps, "run_native_command", seen.append)
         _feed_inputs(monkeypatch, ["Get-ChildItem | Sort-Object Name", "exit"])
-        shell.main()
+        repl.main()
         assert seen == ["Get-ChildItem | Sort-Object Name"]
 
     def test_failing_native_command_does_not_kill_the_shell(self, isolated_cwd, monkeypatch, capsys):
         def boom(_):
             raise OSError("cannot start")
-        monkeypatch.setattr(shell, "run_native_command", boom)
+        monkeypatch.setattr(ps, "run_native_command", boom)
         _feed_inputs(monkeypatch, ["whatever", "exit"])
-        shell.main()
+        repl.main()
         assert "cannot start" in capsys.readouterr().err
 
 
 class TestWindowsConsolePrep:
     def test_noop_off_windows(self, monkeypatch):
-        monkeypatch.setattr(shell, "IS_WINDOWS", False)
-        monkeypatch.setattr(shell.sys, "stdout", object())  # would raise if touched
-        shell._prepare_windows_console()
+        monkeypatch.setattr(ps, "IS_WINDOWS", False)
+        monkeypatch.setattr(sys, "stdout", object())  # would raise if touched
+        ps.prepare_windows_console()
 
     def test_enables_ansi_and_safe_encoding_on_windows(self, monkeypatch):
         import ctypes
-        monkeypatch.setattr(shell, "IS_WINDOWS", True)
+        monkeypatch.setattr(ps, "IS_WINDOWS", True)
         record = {"reconfigure": []}
 
         class Stream:
             def reconfigure(self, **kw):
                 record["reconfigure"].append(kw)
 
-        monkeypatch.setattr(shell.sys, "stdout", Stream())
-        monkeypatch.setattr(shell.sys, "stderr", Stream())
+        monkeypatch.setattr(sys, "stdout", Stream())
+        monkeypatch.setattr(sys, "stderr", Stream())
 
         class Kernel32:
             def GetStdHandle(self, which):
@@ -403,19 +403,19 @@ class TestWindowsConsolePrep:
             kernel32 = Kernel32()
 
         monkeypatch.setattr(ctypes, "windll", Windll, raising=False)
-        shell._prepare_windows_console()
+        ps.prepare_windows_console()
         assert record["reconfigure"] == [{"errors": "replace"}, {"errors": "replace"}]
         assert record["handle"] == -11 and record["mode"] == 0x0003 | 0x0004
 
     def test_failures_are_swallowed(self, monkeypatch):
-        monkeypatch.setattr(shell, "IS_WINDOWS", True)  # no ctypes.windll on Linux, streams may lack reconfigure
-        monkeypatch.setattr(shell.sys, "stdout", object())
-        monkeypatch.setattr(shell.sys, "stderr", object())
-        shell._prepare_windows_console()
+        monkeypatch.setattr(ps, "IS_WINDOWS", True)  # no ctypes.windll on Linux, streams may lack reconfigure
+        monkeypatch.setattr(sys, "stdout", object())
+        monkeypatch.setattr(sys, "stderr", object())
+        ps.prepare_windows_console()
 
     def test_console_not_attached_leaves_mode_alone(self, monkeypatch):
         import ctypes
-        monkeypatch.setattr(shell, "IS_WINDOWS", True)
+        monkeypatch.setattr(ps, "IS_WINDOWS", True)
         calls = []
 
         class Kernel32:
@@ -432,7 +432,7 @@ class TestWindowsConsolePrep:
             kernel32 = Kernel32()
 
         monkeypatch.setattr(ctypes, "windll", Windll, raising=False)
-        shell._prepare_windows_console()
+        ps.prepare_windows_console()
         assert calls == []
 
 
@@ -445,38 +445,38 @@ class TestRealPowerShell:
         monkeypatch.setenv("NATIVE_SHELL", "pwsh")  # real env var: survives main()'s .env reload
 
     def test_runs_powershell_syntax(self, capfd):
-        shell.run_native_command("Write-Output ('a','b','c' | ForEach-Object { $_.ToUpper() })")
+        ps.run_native_command("Write-Output ('a','b','c' | ForEach-Object { $_.ToUpper() })")
         assert capfd.readouterr().out.split() == ["A", "B", "C"]
 
     def test_hostile_quoting_arrives_intact(self, capfd):
-        shell.run_native_command("Write-Output 'it''s & | ; \"quoted\" $x'")
+        ps.run_native_command("Write-Output 'it''s & | ; \"quoted\" $x'")
         assert capfd.readouterr().out.strip() == 'it\'s & | ; "quoted" $x'
 
     @pytest.mark.skipif(os.name == "nt", reason="encoding of redirected PowerShell output on Windows is not yet verified")
     def test_unicode_round_trips(self, capfd):
-        shell.run_native_command("Write-Output 'héllo ✓'")
+        ps.run_native_command("Write-Output 'héllo ✓'")
         assert "héllo ✓" in capfd.readouterr().out
 
     def test_pipeline_objects_work(self, capfd, tmp_path):
         (tmp_path / "one.txt").write_text("1")
         (tmp_path / "two.log").write_text("2")
-        shell.run_native_command(f"Get-ChildItem -LiteralPath '{tmp_path}' -Filter *.txt | Select-Object -ExpandProperty Name")
+        ps.run_native_command(f"Get-ChildItem -LiteralPath '{tmp_path}' -Filter *.txt | Select-Object -ExpandProperty Name")
         assert capfd.readouterr().out.split() == ["one.txt"]
 
     def test_runs_in_the_shells_current_directory(self, capfd, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        shell.run_native_command("(Get-Location).Path")
+        ps.run_native_command("(Get-Location).Path")
         assert os.path.realpath(capfd.readouterr().out.strip()) == os.path.realpath(str(tmp_path))
 
     def test_a_failing_command_does_not_raise(self, capfd):
-        shell.run_native_command("Get-Item /definitely/not/here")
-        shell.run_native_command("exit 3")
+        ps.run_native_command("Get-Item /definitely/not/here")
+        ps.run_native_command("exit 3")
 
     def test_whole_shell_session_with_cd_and_powershell(self, isolated_cwd, monkeypatch, capfd):
         sub = isolated_cwd / "sub"
         sub.mkdir()
         (sub / "marker.txt").write_text("x")
         _feed_inputs(monkeypatch, [f"cd '{sub}'", "Get-ChildItem | ForEach-Object Name", "exit"])
-        shell.main()
+        repl.main()
         out = capfd.readouterr().out
         assert "marker.txt" in out and "Native commands (typed without @) run in: PowerShell 7+" in out

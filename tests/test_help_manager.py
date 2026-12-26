@@ -41,10 +41,10 @@ class TestDisplayHelp:
     def test_includes_core_command_reference(self, capsys):
         help_manager.display_help()
         out = capsys.readouterr().out
-        for expected in ["help", "cd", "exit / quit", "shell:reload", "shell:addtool", "shell:prompt"]:
+        for expected in ["help", "cd", "exit / quit", "shell:reload", "shell:addtool", "shell:prompt", "shell:memory", "shell:plugins", "shell:llm", "persist"]:
             assert expected in out
 
     def test_includes_native_fallthrough_section(self, capsys):
         help_manager.display_help()
         out = capsys.readouterr().out
-        assert "NATIVE LINUX FALL-THROUGH" in out
+        assert "NATIVE SHELL FALL-THROUGH" in out and "shell:native" in out

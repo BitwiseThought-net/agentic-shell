@@ -35,7 +35,8 @@ jobs:
       - name: Run tests
         run: |
           pytest -q \
-            --cov=shell \
+            --cov=agentic_shell \
+            --cov=plugins \
             --cov=help_manager \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \

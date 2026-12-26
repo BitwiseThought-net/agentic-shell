@@ -19,7 +19,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-import shell  # noqa: E402
+from agentic_shell import agent as agent_mod, settings, team  # noqa: E402
 
 
 @pytest.fixture
@@ -79,11 +79,17 @@ def forbid_external_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
 
 
+HERMETIC_ENV_PREFIXES = ("LLM_", "LITELLM_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API_KEY", "MISTRAL_", "XAI_",
+                         "GROQ_", "TOGETHER_", "FIREWORKS_", "OPENROUTER_", "AZURE_OPENAI_", "AWS_", "BEDROCK_",
+                         "OLLAMA_", "NATIVE_SHELL", "AGENTIC_", "MEM0_", "ZEP_", "LETTA_", "COGNEE_")
+
+
 @pytest.fixture(autouse=True)
 def hermetic_llm_environment(monkeypatch):
-    """A developer's real LITELLM_* / LLM_PROVIDER variables must never leak into (or be hit by) tests."""
-    for key in shell.LLM_ENV_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    """A developer's real provider keys / settings must never leak into (or be used by) tests."""
+    for key in list(os.environ):
+        if key.startswith(HERMETIC_ENV_PREFIXES):
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -92,13 +98,13 @@ def reset_shell_globals():
     Snapshots and restores shell.py's module-level mutable globals so that
     one test populating ENV_CONFIG or AI_AGENTS can never affect another.
     """
-    original_env = dict(shell.ENV_CONFIG)
-    original_agents = dict(shell.AI_AGENTS)
+    original_env = dict(settings.ENV_CONFIG)
+    original_agents = dict(team.AI_AGENTS)
     yield
-    shell.ENV_CONFIG.clear()
-    shell.ENV_CONFIG.update(original_env)
-    shell.AI_AGENTS.clear()
-    shell.AI_AGENTS.update(original_agents)
+    settings.ENV_CONFIG.clear()
+    settings.ENV_CONFIG.update(original_env)
+    team.AI_AGENTS.clear()
+    team.AI_AGENTS.update(original_agents)
 
 
 @pytest.fixture
@@ -111,7 +117,7 @@ def make_agent(tmp_path):
     def _make(name="agent", role="tester", system_prompt="You are a test agent.",
               tools=None, working_directory=None):
         workdir = working_directory or str(tmp_path / "workspace")
-        return shell.AgenticAI(
+        return agent_mod.AgenticAI(
             name=name,
             role=role,
             system_prompt=system_prompt,
@@ -119,3 +125,12 @@ def make_agent(tmp_path):
             working_directory=workdir,
         )
     return _make
+
+
+@pytest.fixture
+def server():
+    """A fake LLM/HTTP server on loopback (see fake_servers.py)."""
+    from fake_servers import FakeLLMServer
+    fake = FakeLLMServer()
+    yield fake
+    fake.close()
