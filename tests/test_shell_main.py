@@ -12,7 +12,7 @@ import builtins
 
 import pytest
 
-import shell
+from agentic_shell import agent as agent_mod, repl, team
 import help_manager
 from _markers import requires_posix
 
@@ -37,37 +37,37 @@ def _feed_inputs(monkeypatch, commands):
 class TestMainLoopControl:
     def test_exits_cleanly_on_exit_command(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
     def test_exits_cleanly_on_quit_command(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["quit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
     def test_blank_input_is_ignored_and_loop_continues(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["", "   ", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
     def test_unrecognized_command_does_not_crash(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["totally-unknown-command --flag", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
     def test_eof_exits_cleanly(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, [EOFError()])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
     def test_keyboard_interrupt_exits_cleanly(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, [KeyboardInterrupt()])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
@@ -76,7 +76,7 @@ class TestMainNativeFallThrough:
     @requires_posix
     def test_unmatched_command_is_forwarded_to_bash(self, isolated_cwd, monkeypatch, capfd):
         _feed_inputs(monkeypatch, ["echo from-native-shell", "exit"])
-        shell.main()
+        repl.main()
         out = capfd.readouterr().out
         # subprocess.run(shell=True) inherits the real stdout fd, so this
         # needs file-descriptor-level capture rather than capsys.
@@ -84,7 +84,7 @@ class TestMainNativeFallThrough:
 
     def test_failed_native_command_does_not_crash(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["this_binary_does_not_exist_xyz", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Exiting custom shell." in out
 
@@ -97,31 +97,31 @@ class TestMainNativeFallThrough:
 
         monkeypatch.setattr(subprocess_module, "run", fake_run)
         _feed_inputs(monkeypatch, ["echo hi", "exit"])
-        shell.main()
+        repl.main()
         err = capsys.readouterr().err
         assert "Error: could not spawn shell" in err
 
 
 class TestMainAgentRouting:
     def test_at_agent_summons_known_agent(self, isolated_cwd, monkeypatch):
-        shell.AI_AGENTS.clear()
-        agent = shell.AgenticAI(
+        team.AI_AGENTS.clear()
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="p",
             tools=["all"], working_directory=str(isolated_cwd / "ws"),
         )
-        shell.AI_AGENTS["dev"] = agent
+        team.AI_AGENTS["dev"] = agent
         activated_with = {}
         monkeypatch.setattr(agent, "activate", lambda message: activated_with.setdefault("message", message))
 
         _feed_inputs(monkeypatch, ["@dev check status please", "exit"])
-        shell.main()
+        repl.main()
 
         assert activated_with["message"] == "check status please"
 
     def test_at_unknown_agent_reports_not_found(self, isolated_cwd, monkeypatch, capsys):
-        shell.AI_AGENTS.clear()
+        team.AI_AGENTS.clear()
         _feed_inputs(monkeypatch, ["@ghost hello", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "@ghost not found" in out
 
@@ -135,7 +135,7 @@ class TestMainHelpCommand:
 
         monkeypatch.setattr(help_manager, "display_help", fake_display_help)
         _feed_inputs(monkeypatch, ["help", "exit"])
-        shell.main()
+        repl.main()
         assert "agents" in called
 
 
@@ -144,20 +144,20 @@ class TestMainCdCommand:
         target = isolated_cwd / "subdir"
         target.mkdir()
         _feed_inputs(monkeypatch, [f"cd {target}", "exit"])
-        shell.main()
+        repl.main()
         import os
         assert os.getcwd() == str(target)
 
     def test_cd_with_no_args_defaults_to_current_directory(self, isolated_cwd, monkeypatch):
         _feed_inputs(monkeypatch, ["cd", "exit"])
         # Should not raise even with no destination argument.
-        shell.main()
+        repl.main()
 
     def test_cd_to_nonexistent_directory_reports_error_without_crashing(
         self, isolated_cwd, monkeypatch, capsys,
     ):
         _feed_inputs(monkeypatch, ["cd /no/such/path/xyz", "exit"])
-        shell.main()
+        repl.main()
         err = capsys.readouterr().err
         assert "cd:" in err
 
@@ -166,10 +166,10 @@ class TestMainReloadCommand:
     def test_shell_reload_reloads_env_and_agents(self, isolated_cwd, monkeypatch, capsys):
         env_calls = []
         agent_calls = []
-        monkeypatch.setattr(shell, "load_env_config", lambda path: env_calls.append(path))
-        monkeypatch.setattr(shell, "load_agent_team", lambda path: agent_calls.append(path))
+        monkeypatch.setattr(repl, "load_env_config", lambda path: env_calls.append(path))
+        monkeypatch.setattr(repl, "load_agent_team", lambda path: agent_calls.append(path))
         _feed_inputs(monkeypatch, ["shell:reload", "exit"])
-        shell.main()
+        repl.main()
         # Called once at startup, once on reload.
         env_path = str(isolated_cwd / ".env")
         agents_path = str(isolated_cwd / "agents.json")
@@ -182,62 +182,62 @@ class TestMainReloadCommand:
 class TestMainAddToolCommand:
     def test_addtool_with_missing_args_shows_usage(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["shell:addtool", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Usage: shell:addtool" in out
 
     def test_addtool_with_only_one_arg_shows_usage(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["shell:addtool dev", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Usage: shell:addtool" in out
 
     def test_addtool_adds_new_tool_to_known_agent(self, isolated_cwd, monkeypatch, capsys):
-        shell.AI_AGENTS.clear()
-        agent = shell.AgenticAI(
+        team.AI_AGENTS.clear()
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="p",
             tools=["git"], working_directory=str(isolated_cwd / "ws"),
         )
-        shell.AI_AGENTS["dev"] = agent
+        team.AI_AGENTS["dev"] = agent
 
         _feed_inputs(monkeypatch, ["shell:addtool dev docker", "exit"])
-        shell.main()
+        repl.main()
 
         assert "docker" in agent.tools
         out = capsys.readouterr().out
         assert "Added tool 'docker' to @dev" in out
 
     def test_addtool_strips_at_symbol_from_agent_name(self, isolated_cwd, monkeypatch):
-        shell.AI_AGENTS.clear()
-        agent = shell.AgenticAI(
+        team.AI_AGENTS.clear()
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="p",
             tools=["git"], working_directory=str(isolated_cwd / "ws"),
         )
-        shell.AI_AGENTS["dev"] = agent
+        team.AI_AGENTS["dev"] = agent
 
         _feed_inputs(monkeypatch, ["shell:addtool @dev docker", "exit"])
-        shell.main()
+        repl.main()
         assert "docker" in agent.tools
 
     def test_addtool_does_not_duplicate_existing_tool(self, isolated_cwd, monkeypatch, capsys):
-        shell.AI_AGENTS.clear()
-        agent = shell.AgenticAI(
+        team.AI_AGENTS.clear()
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="p",
             tools=["git"], working_directory=str(isolated_cwd / "ws"),
         )
-        shell.AI_AGENTS["dev"] = agent
+        team.AI_AGENTS["dev"] = agent
 
         _feed_inputs(monkeypatch, ["shell:addtool dev git", "exit"])
-        shell.main()
+        repl.main()
 
         assert agent.tools.count("git") == 1
         out = capsys.readouterr().out
         assert "already assigned" in out
 
     def test_addtool_for_unknown_agent_reports_not_found(self, isolated_cwd, monkeypatch, capsys):
-        shell.AI_AGENTS.clear()
+        team.AI_AGENTS.clear()
         _feed_inputs(monkeypatch, ["shell:addtool ghost docker", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "@ghost not found" in out
 
@@ -250,7 +250,7 @@ class TestScriptEntryPoint:
         import runpy
 
         monkeypatch.setattr("builtins.input", lambda _prompt="": "exit")
-        script = os.path.abspath(shell.__file__)
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "shell.py")
         runpy.run_path(script, run_name="__main__")
         assert "Exiting custom shell." in capsys.readouterr().out
 
@@ -262,7 +262,7 @@ class TestMainRobustness:
             {"team_name": "T", "agents": [{"name": "a", "working_directory": "./ws"}]}))
         elsewhere = tmp_path_factory.mktemp("elsewhere")
         _feed_inputs(monkeypatch, [f"cd {elsewhere}", "shell:reload", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "Failed to load agent configuration" not in out
         assert not (elsewhere / "ws").exists()
@@ -272,7 +272,7 @@ class TestMainRobustness:
         target = isolated_cwd / "dir with  spaces"
         target.mkdir()
         _feed_inputs(monkeypatch, [f'cd "{target}"', "exit"])
-        shell.main()
+        repl.main()
         assert os.getcwd() == str(target)
 
     def test_cd_expands_tilde(self, isolated_cwd, monkeypatch):
@@ -282,23 +282,23 @@ class TestMainRobustness:
         sub = isolated_cwd / "sub"
         sub.mkdir()
         _feed_inputs(monkeypatch, ["cd ~/sub", "exit"])
-        shell.main()
+        repl.main()
         assert os.getcwd() == str(sub)
 
     def test_agent_message_preserves_original_spacing(self, isolated_cwd, monkeypatch, make_agent):
         received = []
         agent = make_agent(name="bot")
         monkeypatch.setattr(agent, "activate", lambda q: received.append(q))
-        monkeypatch.setattr(shell, "load_agent_team", lambda path: shell.AI_AGENTS.update(bot=agent))
+        monkeypatch.setattr(repl, "load_agent_team", lambda path: team.AI_AGENTS.update(bot=agent))
         _feed_inputs(monkeypatch, ['@bot  commit -m   "a  b"', "exit"])
-        shell.main()
+        repl.main()
         assert received == ['commit -m   "a  b"']
 
     def test_agent_with_no_message_gets_empty_string(self, isolated_cwd, monkeypatch, make_agent):
         received = []
         agent = make_agent(name="bot")
         monkeypatch.setattr(agent, "activate", lambda q: received.append(q))
-        monkeypatch.setattr(shell, "load_agent_team", lambda path: shell.AI_AGENTS.update(bot=agent))
+        monkeypatch.setattr(repl, "load_agent_team", lambda path: team.AI_AGENTS.update(bot=agent))
         _feed_inputs(monkeypatch, ["@bot", "exit"])
-        shell.main()
+        repl.main()
         assert received == [""]

@@ -6,14 +6,14 @@ import urllib.error
 
 import pytest
 
-import shell
+from agentic_shell import agent as agent_mod, settings, team
 from _markers import requires_posix
 
 
 class TestInit:
     def test_creates_workspace_directory(self, tmp_path):
         target = tmp_path / "nested" / "workspace"
-        agent = shell.AgenticAI(
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="prompt",
             tools=["all"], working_directory=str(target),
         )
@@ -22,7 +22,7 @@ class TestInit:
 
     def test_defaults_workspace_when_none_given(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        agent = shell.AgenticAI(
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="prompt",
             tools=["all"], working_directory=None,
         )
@@ -33,7 +33,7 @@ class TestInit:
     def test_defaults_workspace_when_empty_string_given(self, tmp_path, monkeypatch):
         # working_directory="" is falsy, same code path as None.
         monkeypatch.chdir(tmp_path)
-        agent = shell.AgenticAI(
+        agent = agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="prompt",
             tools=["all"], working_directory="",
         )
@@ -43,24 +43,24 @@ class TestInit:
         target = tmp_path / "workspace"
         target.mkdir()
         # Should not raise even though the directory already exists.
-        shell.AgenticAI(
+        agent_mod.AgenticAI(
             name="dev", role="developer", system_prompt="prompt",
             tools=["all"], working_directory=str(target),
         )
 
     def test_ollama_url_built_from_env_config(self, make_agent):
-        shell.ENV_CONFIG.clear()
-        shell.ENV_CONFIG.update({
+        settings.ENV_CONFIG.clear()
+        settings.ENV_CONFIG.update({
             "OLLAMA_HOST": "my-host", "OLLAMA_PORT": "1234", "OLLAMA_MODEL": "mixtral",
         })
         agent = make_agent()
-        assert agent.ollama_url == "http://my-host:1234/api/generate"
+        assert agent.llm.url == "http://my-host:1234/api/generate"
         assert agent.model == "mixtral"
 
     def test_ollama_url_falls_back_to_defaults_when_env_config_empty(self, make_agent):
-        shell.ENV_CONFIG.clear()
+        settings.ENV_CONFIG.clear()
         agent = make_agent()
-        assert agent.ollama_url == "http://localhost:11434/api/generate"
+        assert agent.llm.url == "http://localhost:11434/api/generate"
         assert agent.model == "llama3"
 
     @requires_posix
@@ -222,8 +222,8 @@ class TestQueryOllama:
         def fake_urlopen(req, timeout=None):
             return _FakeUrlopenResponse(b'{"response": "  hello there  "}')
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        result = agent.query_ollama("system prompt", "user prompt")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        result = agent.query_llm("system prompt", "user prompt")
         assert result == "hello there"
 
     def test_missing_response_key_returns_empty_string(self, make_agent, monkeypatch):
@@ -232,8 +232,8 @@ class TestQueryOllama:
         def fake_urlopen(req, timeout=None):
             return _FakeUrlopenResponse(b'{}')
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        result = agent.query_ollama("system prompt", "user prompt")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        result = agent.query_llm("system prompt", "user prompt")
         assert result == ""
 
     def test_url_error_reports_connection_failure(self, make_agent, monkeypatch):
@@ -242,10 +242,10 @@ class TestQueryOllama:
         def fake_urlopen(req, timeout=None):
             raise urllib.error.URLError("connection refused")
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        result = agent.query_ollama("system prompt", "user prompt")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        result = agent.query_llm("system prompt", "user prompt")
         assert "ERROR_CONNECTION_FAILED" in result
-        assert agent.ollama_url in result
+        assert agent.llm.url in result
 
     def test_malformed_json_response_reports_parsing_error(self, make_agent, monkeypatch):
         agent = make_agent()
@@ -253,8 +253,8 @@ class TestQueryOllama:
         def fake_urlopen(req, timeout=None):
             return _FakeUrlopenResponse(b"not valid json")
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        result = agent.query_ollama("system prompt", "user prompt")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        result = agent.query_llm("system prompt", "user prompt")
         assert "ERROR_PARSING" in result
 
     def test_request_body_includes_model_and_prompts(self, make_agent, monkeypatch):
@@ -266,8 +266,8 @@ class TestQueryOllama:
             captured["url"] = req.full_url
             return _FakeUrlopenResponse(b'{"response": "ok"}')
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        agent.query_ollama("sys-prompt", "user-prompt")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        agent.query_llm("sys-prompt", "user-prompt")
 
         import json as _json
         body = _json.loads(captured["data"].decode("utf-8"))
@@ -275,14 +275,14 @@ class TestQueryOllama:
         assert body["prompt"] == "user-prompt"
         assert body["stream"] is False
         assert body["model"] == agent.model
-        assert captured["url"] == agent.ollama_url
+        assert captured["url"] == agent.llm.url
 
 
 class TestActivate:
     def test_reports_connection_failure_without_raising(self, make_agent, monkeypatch, capsys):
         agent = make_agent()
         monkeypatch.setattr(
-            agent, "query_ollama",
+            agent, "query_llm",
             lambda system_prompt, prompt: "ERROR_CONNECTION_FAILED: nope",
         )
         agent.activate("do something")
@@ -293,7 +293,7 @@ class TestActivate:
     def test_executes_tool_when_json_execute_directive_returned(self, make_agent, monkeypatch, capsys):
         agent = make_agent(tools=["all"])
         monkeypatch.setattr(
-            agent, "query_ollama",
+            agent, "query_llm",
             lambda system_prompt, prompt: '{"execute": "echo from-agent"}',
         )
         agent.activate("run a command")
@@ -305,7 +305,7 @@ class TestActivate:
     def test_strips_markdown_json_fences_before_parsing(self, make_agent, monkeypatch, capsys):
         agent = make_agent(tools=["all"])
         monkeypatch.setattr(
-            agent, "query_ollama",
+            agent, "query_llm",
             lambda system_prompt, prompt: '```json\n{"execute": "echo fenced"}\n```',
         )
         agent.activate("run a command")
@@ -315,7 +315,7 @@ class TestActivate:
     def test_plain_text_response_is_printed_as_is(self, make_agent, monkeypatch, capsys):
         agent = make_agent()
         monkeypatch.setattr(
-            agent, "query_ollama",
+            agent, "query_llm",
             lambda system_prompt, prompt: "Just a conversational reply.",
         )
         agent.activate("say hello")
@@ -326,7 +326,7 @@ class TestActivate:
     def test_valid_json_without_execute_key_falls_through_to_text(self, make_agent, monkeypatch, capsys):
         agent = make_agent()
         monkeypatch.setattr(
-            agent, "query_ollama",
+            agent, "query_llm",
             lambda system_prompt, prompt: '{"note": "no execute key here"}',
         )
         agent.activate("say hello")
@@ -338,11 +338,11 @@ class TestActivate:
         agent = make_agent(system_prompt="Base prompt.")
         captured = {}
 
-        def fake_query_ollama(system_prompt, prompt):
+        def fake_query_llm(system_prompt, prompt):
             captured["system_prompt"] = system_prompt
             return "a reply"
 
-        monkeypatch.setattr(agent, "query_ollama", fake_query_ollama)
+        monkeypatch.setattr(agent, "query_llm", fake_query_llm)
         agent.activate("hello")
         assert "Base prompt." in captured["system_prompt"]
         assert agent.workspace_path in captured["system_prompt"]
@@ -467,18 +467,18 @@ class TestOllamaTimeout:
             seen["timeout"] = timeout
             return _FakeUrlopenResponse(b'{"response": "ok"}')
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        agent.query_ollama("s", "p")
-        assert seen["timeout"] == shell.DEFAULT_OLLAMA_TIMEOUT
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        agent.query_llm("s", "p")
+        assert seen["timeout"] == 120.0
 
     def test_timeout_configurable_via_env(self, make_agent, monkeypatch):
-        shell.ENV_CONFIG["OLLAMA_TIMEOUT"] = "7.5"
+        settings.ENV_CONFIG["OLLAMA_TIMEOUT"] = "7.5"
         agent = make_agent()
         assert agent.timeout == 7.5
 
     def test_invalid_timeout_falls_back_to_default(self, make_agent):
-        shell.ENV_CONFIG["OLLAMA_TIMEOUT"] = "soon"
-        assert make_agent().timeout == shell.DEFAULT_OLLAMA_TIMEOUT
+        settings.ENV_CONFIG["OLLAMA_TIMEOUT"] = "soon"
+        assert make_agent().timeout == 120.0
 
     def test_read_timeout_reports_error_timeout(self, make_agent, monkeypatch):
         agent = make_agent()
@@ -486,13 +486,13 @@ class TestOllamaTimeout:
         def fake_urlopen(req, timeout=None):
             raise TimeoutError("timed out")
 
-        monkeypatch.setattr(shell.urllib.request, "urlopen", fake_urlopen)
-        result = agent.query_ollama("s", "p")
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        result = agent.query_llm("s", "p")
         assert result.startswith("ERROR_TIMEOUT")
 
     def test_activate_reports_timeout_without_raising(self, make_agent, monkeypatch, capsys):
         agent = make_agent()
-        monkeypatch.setattr(agent, "query_ollama", lambda s, p: "ERROR_TIMEOUT: slow")
+        monkeypatch.setattr(agent, "query_llm", lambda s, p: "ERROR_TIMEOUT: slow")
         agent.activate("hello")
         assert "ERROR_TIMEOUT" in capsys.readouterr().out
 
@@ -502,7 +502,7 @@ class TestActivateOddJson:
                                        '{"execute": 5}', '{"execute": null}'])
     def test_non_command_json_is_printed_as_text_not_executed(self, make_agent, monkeypatch, capsys, reply):
         agent = make_agent(tools=["all"])
-        monkeypatch.setattr(agent, "query_ollama", lambda s, p: reply)
+        monkeypatch.setattr(agent, "query_llm", lambda s, p: reply)
         calls = []
         monkeypatch.setattr(agent, "execute_system_tool", lambda c: calls.append(c))
         agent.activate("hi")
@@ -515,22 +515,22 @@ class TestToolTimeout:
         (None, 30), ("abc", 30), (0, 30), (-1, 30), ("nan", 30), ("inf", 30), (900, 900), ("45", 45),
     ])
     def test_value_is_validated(self, tmp_path, value, expected):
-        agent = shell.AgenticAI("a", "r", "p", ["all"], str(tmp_path), tool_timeout=value)
+        agent = agent_mod.AgenticAI("a", "r", "p", ["all"], str(tmp_path), tool_timeout=value)
         assert agent.tool_timeout == expected
 
     def test_loaded_from_config_and_passed_to_subprocess(self, isolated_cwd, monkeypatch):
         (isolated_cwd / "agents.json").write_text('{"agents": [{"name": "slow", "tool_timeout": 900}]}')
-        shell.load_agent_team("agents.json")
-        assert shell.AI_AGENTS["slow"].tool_timeout == 900
+        team.load_agent_team("agents.json")
+        assert team.AI_AGENTS["slow"].tool_timeout == 900
         seen = {}
 
         def fake_run(argv, **kwargs):
             seen.update(kwargs)
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-        monkeypatch.setattr(shell.shutil, "which", lambda name: "/bin/tool.exe")
-        monkeypatch.setattr(shell.subprocess, "run", fake_run)
-        agent = shell.AI_AGENTS["slow"]
+        monkeypatch.setattr(shutil, "which", lambda name: "/bin/tool.exe")
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        agent = team.AI_AGENTS["slow"]
         agent.tools = ["tool"]
         assert "after 900 seconds" in agent.execute_system_tool("tool")
         assert seen["timeout"] == 900

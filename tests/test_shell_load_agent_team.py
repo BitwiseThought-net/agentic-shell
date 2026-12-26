@@ -1,6 +1,6 @@
 import json
 
-import shell
+from agentic_shell import team
 
 
 VALID_CONFIG = {
@@ -29,11 +29,11 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(VALID_CONFIG))
 
-        shell.load_agent_team(str(config_path))
+        team.load_agent_team(str(config_path))
 
-        assert set(shell.AI_AGENTS.keys()) == {"git_guru", "sys_admin"}
-        assert shell.AI_AGENTS["git_guru"].role == "Git version control assistant"
-        assert shell.AI_AGENTS["git_guru"].tools == ["git"]
+        assert set(team.AI_AGENTS.keys()) == {"git_guru", "sys_admin"}
+        assert team.AI_AGENTS["git_guru"].role == "Git version control assistant"
+        assert team.AI_AGENTS["git_guru"].tools == ["git"]
 
     def test_agent_names_are_lowercased(self, isolated_cwd):
         config = {
@@ -46,34 +46,34 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(config))
 
-        shell.load_agent_team(str(config_path))
-        assert "git_guru" in shell.AI_AGENTS
-        assert "GiT_GuRu" not in shell.AI_AGENTS
+        team.load_agent_team(str(config_path))
+        assert "git_guru" in team.AI_AGENTS
+        assert "GiT_GuRu" not in team.AI_AGENTS
 
     def test_clears_previous_agents_before_loading(self, isolated_cwd):
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(VALID_CONFIG))
-        shell.load_agent_team(str(config_path))
-        assert len(shell.AI_AGENTS) == 2
+        team.load_agent_team(str(config_path))
+        assert len(team.AI_AGENTS) == 2
 
         smaller_config = {
             "team_name": "Smaller Team",
             "agents": [VALID_CONFIG["agents"][0]],
         }
         config_path.write_text(json.dumps(smaller_config))
-        shell.load_agent_team(str(config_path))
-        assert set(shell.AI_AGENTS.keys()) == {"git_guru"}
+        team.load_agent_team(str(config_path))
+        assert set(team.AI_AGENTS.keys()) == {"git_guru"}
 
     def test_missing_file_leaves_existing_agents_untouched(self, isolated_cwd):
-        shell.AI_AGENTS.clear()
-        shell.AI_AGENTS["preexisting"] = object()
+        team.AI_AGENTS.clear()
+        team.AI_AGENTS["preexisting"] = object()
 
-        shell.load_agent_team(str(isolated_cwd / "does_not_exist.json"))
+        team.load_agent_team(str(isolated_cwd / "does_not_exist.json"))
 
-        assert "preexisting" in shell.AI_AGENTS
+        assert "preexisting" in team.AI_AGENTS
 
     def test_missing_file_prints_warning(self, isolated_cwd, capsys):
-        shell.load_agent_team(str(isolated_cwd / "does_not_exist.json"))
+        team.load_agent_team(str(isolated_cwd / "does_not_exist.json"))
         out = capsys.readouterr().out
         assert "Failed to load agent configuration" in out
 
@@ -81,7 +81,7 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text("{not valid json")
 
-        shell.load_agent_team(str(config_path))
+        team.load_agent_team(str(config_path))
 
         out = capsys.readouterr().out
         assert "Failed to load agent configuration" in out
@@ -94,7 +94,7 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(config))
 
-        shell.load_agent_team(str(config_path))
+        team.load_agent_team(str(config_path))
 
         out = capsys.readouterr().out
         assert "Failed to load agent configuration" in out
@@ -104,8 +104,8 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(config))
 
-        shell.load_agent_team(str(config_path))
-        assert shell.AI_AGENTS == {}
+        team.load_agent_team(str(config_path))
+        assert team.AI_AGENTS == {}
 
     def test_missing_optional_fields_default_sensibly(self, isolated_cwd):
         config = {
@@ -115,9 +115,9 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(config))
 
-        shell.load_agent_team(str(config_path))
+        team.load_agent_team(str(config_path))
 
-        agent = shell.AI_AGENTS["minimal"]
+        agent = team.AI_AGENTS["minimal"]
         assert agent.role is None
         assert agent.system_prompt is None
         assert agent.tools == []
@@ -127,7 +127,7 @@ class TestLoadAgentTeam:
         config_path = isolated_cwd / "agents.json"
         config_path.write_text(json.dumps(VALID_CONFIG))
 
-        shell.load_agent_team(str(config_path))
+        team.load_agent_team(str(config_path))
 
         out = capsys.readouterr().out
         assert "Test Team" in out
@@ -137,7 +137,7 @@ class TestLoadAgentTeam:
 
 class TestLoadAgentTeamRobustness:
     def test_bad_entry_keeps_previous_team_intact(self, isolated_cwd, make_agent):
-        shell.AI_AGENTS["old"] = make_agent(name="old")
+        team.AI_AGENTS["old"] = make_agent(name="old")
         config = {"agents": [
             {"name": "good", "working_directory": "./ws_good"},
             {"role": "no name here"},
@@ -145,9 +145,9 @@ class TestLoadAgentTeamRobustness:
         path = isolated_cwd / "agents.json"
         path.write_text(json.dumps(config))
 
-        shell.load_agent_team(str(path))
+        team.load_agent_team(str(path))
 
-        assert list(shell.AI_AGENTS) == ["old"]
+        assert list(team.AI_AGENTS) == ["old"]
 
     def test_relative_workspace_resolves_against_config_folder_not_cwd(self, isolated_cwd, tmp_path_factory, monkeypatch):
         config_dir = isolated_cwd / "project"
@@ -157,7 +157,7 @@ class TestLoadAgentTeamRobustness:
         elsewhere = tmp_path_factory.mktemp("elsewhere")
         monkeypatch.chdir(elsewhere)
 
-        shell.load_agent_team(str(config_dir / "agents.json"))
+        team.load_agent_team(str(config_dir / "agents.json"))
 
-        assert shell.AI_AGENTS["a"].workspace_path == str(config_dir / "ws")
+        assert team.AI_AGENTS["a"].workspace_path == str(config_dir / "ws")
         assert not (elsewhere / "ws").exists()

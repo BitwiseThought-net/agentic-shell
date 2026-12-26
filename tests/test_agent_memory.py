@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-import shell
+from agentic_shell import agent as agent_mod, repl, settings, team
 from test_shell_main import _feed_inputs  # same canned-input helper as the REPL tests
 from _markers import requires_posix
 
@@ -20,7 +20,7 @@ def mem_dir(tmp_path):
 @pytest.fixture
 def make_mem_agent(tmp_path, mem_dir):
     def _make(name="dev", tools=None, log=True, update=True, memory_dir=True, **kw):
-        return shell.AgenticAI(
+        return agent_mod.AgenticAI(
             name=name, role="r", system_prompt="BASE PROMPT.",
             tools=tools if tools is not None else ["all"],
             working_directory=str(tmp_path / "ws"),
@@ -35,7 +35,7 @@ def _reply(agent, monkeypatch, text, capture=None):
         if capture is not None:
             capture.append(system_prompt)
         return text
-    monkeypatch.setattr(agent, "query_ollama", fake)
+    monkeypatch.setattr(agent, "query_llm", fake)
 
 
 class TestFeatureFlags:
@@ -46,9 +46,11 @@ class TestFeatureFlags:
         agent.execute_system_tool("echo hi")
         assert not (tmp_path / "memory").exists()
 
-    def test_flags_need_a_memory_dir(self, make_mem_agent):
+    def test_log_needs_a_memory_backend_but_self_update_works_without_one(self, make_mem_agent):
         agent = make_mem_agent(memory_dir=False)
-        assert agent.log_enabled is False and agent.self_update is False
+        assert agent.log_enabled is False and agent.self_update is True
+        assert "for this session only" in agent.apply_prompt_update("lasts until exit")
+        assert agent.refinements == "lasts until exit"
 
     def test_flags_are_independent(self, make_mem_agent):
         agent = make_mem_agent(log=True, update=False)
@@ -137,7 +139,8 @@ class TestActionLog:
     def test_degenerate_agent_name_gets_fallback_filename(self, make_mem_agent, mem_dir):
         agent = make_mem_agent(name="...")
         agent.execute_system_tool("echo hi")
-        assert (mem_dir / "agent_log" / "agent.md").exists()
+        files = [f.name for f in (mem_dir / "agent_log").iterdir()]
+        assert len(files) == 1 and files[0].startswith("agent-") and files[0].endswith(".md")  # unique, never collides
 
     @requires_posix
     def test_log_write_failure_is_reported_not_raised(self, make_mem_agent, mem_dir, capsys):
@@ -234,13 +237,13 @@ class TestPromptRefinements:
 
     def test_oversized_update_rejected_and_not_saved(self, make_mem_agent, mem_dir):
         agent = make_mem_agent()
-        result = agent.apply_prompt_update("x" * (shell.MAX_REFINEMENT_CHARS + 1))
-        assert "Rejected" in result and str(shell.MAX_REFINEMENT_CHARS) in result
+        result = agent.apply_prompt_update("x" * (agent_mod.MAX_REFINEMENT_CHARS + 1))
+        assert "Rejected" in result and str(agent_mod.MAX_REFINEMENT_CHARS) in result
         assert agent.refinements == "" and not (mem_dir / "agent_prompts").exists()
 
     def test_update_at_exact_limit_accepted(self, make_mem_agent):
         agent = make_mem_agent()
-        assert "saved" in agent.apply_prompt_update("x" * shell.MAX_REFINEMENT_CHARS)
+        assert "saved" in agent.apply_prompt_update("x" * agent_mod.MAX_REFINEMENT_CHARS)
 
     def test_update_refused_when_feature_off(self, make_mem_agent, monkeypatch, capsys):
         agent = make_mem_agent(update=False)
@@ -313,27 +316,27 @@ class TestLoadAgentTeamMemoryWiring:
         return str(tmp_path / "agents.json")
 
     def test_flags_and_default_memory_dir_come_from_config(self, isolated_cwd):
-        shell.load_agent_team(self._write(isolated_cwd, log_to_memory=True, self_update_prompt=True))
-        agent = shell.AI_AGENTS["dev"]
+        team.load_agent_team(self._write(isolated_cwd, log_to_memory=True, self_update_prompt=True))
+        agent = team.AI_AGENTS["dev"]
         assert agent.log_enabled and agent.self_update
-        assert agent.memory_dir == str(isolated_cwd / "memory")
+        assert agent.memory.primary.dir == str(isolated_cwd / "memory")
 
     def test_flags_default_to_off(self, isolated_cwd):
-        shell.load_agent_team(self._write(isolated_cwd))
-        agent = shell.AI_AGENTS["dev"]
+        team.load_agent_team(self._write(isolated_cwd))
+        agent = team.AI_AGENTS["dev"]
         assert not agent.log_enabled and not agent.self_update
 
     def test_memory_dir_configurable_via_env(self, isolated_cwd):
-        shell.ENV_CONFIG["AGENT_MEMORY_DIR"] = "state/brain"
-        shell.load_agent_team(self._write(isolated_cwd, log_to_memory=True))
-        assert shell.AI_AGENTS["dev"].memory_dir == str(isolated_cwd / "state" / "brain")
+        settings.ENV_CONFIG["AGENT_MEMORY_DIR"] = "state/brain"
+        team.load_agent_team(self._write(isolated_cwd, log_to_memory=True))
+        assert team.AI_AGENTS["dev"].memory.primary.dir == str(isolated_cwd / "state" / "brain")
 
     def test_refinements_survive_shell_reload(self, isolated_cwd):
         path = self._write(isolated_cwd, self_update_prompt=True)
-        shell.load_agent_team(path)
-        shell.AI_AGENTS["dev"].apply_prompt_update("keep me")
-        shell.load_agent_team(path)
-        assert shell.AI_AGENTS["dev"].refinements == "keep me"
+        team.load_agent_team(path)
+        team.AI_AGENTS["dev"].apply_prompt_update("keep me")
+        team.load_agent_team(path)
+        assert team.AI_AGENTS["dev"].refinements == "keep me"
 
 
 class TestShellPromptCommand:
@@ -343,12 +346,12 @@ class TestShellPromptCommand:
 
     def test_usage_without_args(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["shell:prompt", "exit"])
-        shell.main()
+        repl.main()
         assert "Usage: shell:prompt" in capsys.readouterr().out
 
     def test_unknown_agent(self, isolated_cwd, monkeypatch, capsys):
         _feed_inputs(monkeypatch, ["shell:prompt @ghost", "exit"])
-        shell.main()
+        repl.main()
         assert "Agent @ghost not found" in capsys.readouterr().out
 
     def test_show_then_reset(self, isolated_cwd, monkeypatch, capsys):
@@ -358,7 +361,7 @@ class TestShellPromptCommand:
         pdir.mkdir(parents=True)
         (pdir / "dev.json").write_text(json.dumps({"refinements": "seeded tip", "history": []}))
         _feed_inputs(monkeypatch, ["shell:prompt @dev", "shell:prompt dev reset", "shell:prompt dev show", "exit"])
-        shell.main()
+        repl.main()
         out = capsys.readouterr().out
         assert "seeded tip" in out
         assert "Cleared prompt refinements" in out
@@ -367,13 +370,13 @@ class TestShellPromptCommand:
     def test_bad_action_shows_usage(self, isolated_cwd, monkeypatch, capsys):
         self._setup(isolated_cwd, monkeypatch, self_update_prompt=True)
         _feed_inputs(monkeypatch, ["shell:prompt dev explode", "exit"])
-        shell.main()
+        repl.main()
         assert "Usage: shell:prompt" in capsys.readouterr().out
 
     def test_agent_without_feature_reports_disabled(self, isolated_cwd, monkeypatch, capsys):
         self._setup(isolated_cwd, monkeypatch)
         _feed_inputs(monkeypatch, ["shell:prompt dev", "exit"])
-        shell.main()
+        repl.main()
         assert "does not have self_update_prompt enabled" in capsys.readouterr().out
 
 
