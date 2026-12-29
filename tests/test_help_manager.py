@@ -32,6 +32,7 @@ class TestDisplayHelp:
         }
         help_manager.display_help(agents)
         out = capsys.readouterr().out
+        assert "Agents work in steps" in out and "Ctrl-C" in out
         assert "@git_guru" in out
         assert "Git version control assistant" in out
         assert "@sys_admin" in out

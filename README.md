@@ -12,6 +12,7 @@
 ## ✨ Features
 
 * **Native Shell Fall-Through Engine:** Works just like your native terminal. Any standard command (`ls`, `cd`, `grep`, `docker`) bypasses the AI layer and executes directly in your native shell: Bash/sh on Linux and macOS, **PowerShell on Windows** (or any shell you pick with `NATIVE_SHELL`). See [Windows & PowerShell](#-windows--powershell).
+* **Agents that work in steps:** An agent can run a command, read what it printed, and decide what to run next, repeating until it can answer. It investigates and diagnoses instead of firing a single command. Output is scrubbed of secrets before the model sees it, and nothing it prints is ever written to memory or logs.
 * **Drop-in LLM providers:** Run fully local inference with [Ollama](https://ollama.com), or use a LiteLLM proxy or any of 11 cloud providers. Each provider is one file in `plugins/llm/`; add or delete a file and nothing else changes. Each agent can use a different one. The core needs only the Python standard library.
 * **Drop-in memory providers:** Every agent gets its own private memory (action log, prompt refinements, remembered facts) in a backend you choose per agent: files, SQLite, RAM, LangGraph, Mem0, Zep, Letta or Cognee, again one file each in `plugins/agent_memory/`.
 * **Prompt persistence you control:** An agent may refine its own prompt; you decide per agent (and at runtime) whether those updates are saved to its private memory or last only for the session.
@@ -247,6 +248,7 @@ All keys besides `name` are optional:
 | :--- | :--- |
 | `role`, `system_prompt`, `allowed_tools`, `working_directory` | The persona, its permissions and its sandbox folder (`allowed_tools` entries are real programs; `"all"` excludes shells and launchers). |
 | `tool_timeout` | Seconds one command may run before it is stopped (default `30`, at most `86400`). Raise it for agents whose tools are slow. |
+| `max_steps`, `max_output_chars`, `history_turns` | How long an agent may work on one request, how much command output the model sees, and how many earlier exchanges it remembers for follow-ups. See **How an agent works on a request** above. |
 | `llm` | This agent's own LLM backend: `"anthropic"` or `{"provider": ..., "model": ..., ...}` (see Option C). Default: the global backend. |
 | `memory` | This agent's private memory: `"sqlite"` or `{"provider": ..., "options": {...}, "log": ..., "recall": ..., "remember": ..., "fallback": ...}`. See **Agent Memory** below. Default: none. |
 | `self_update_prompt` | The agent may store its own prompt refinements (default `false`). |
@@ -274,7 +276,42 @@ To summon a specific AI agent instance and drop its execution into its designate
 ```bash
 custom-shell> @git_guru show me the status of this repository
 ```
-*Behind the scenes:* The wrapper maps this to `git_guru`, queries that agent's LLM backend (its own `llm` setting, else the global default) using its localized system context, receives the `{ "execute": "git status" }` payload structure, validates path permissions, targets `./workspace/repo`, executes the binary, and prints your output return trace.
+*Behind the scenes:* The wrapper maps this to `git_guru` and starts a request: the agent's LLM backend (its own `llm` setting, else the global default) is asked what to do, every command it asks for is validated against the agent's permissions and sandbox, run inside its working directory (`./workspace/repo`), and **its output is handed back to the model**, which can then ask for another command or give you its answer.
+
+### How an agent works on a request
+
+An agent keeps going until the task is done. You can watch every step as it happens.
+
+1. You send a request, for example `@dev why do the tests fail?`
+2. The model replies with a command: `{"execute": "pytest -x"}`.
+3. The shell runs it in the agent's sandbox, with the same permission and path checks as always, and sends the **result back to the model**: the output plus the exit status. A command that was denied or failed is reported the same way, so the model can try something else.
+4. The model reads the result and either asks for another command (back to step 2) or replies in **plain text**, which is its answer and ends the request.
+
+```text
+custom-shell> @dev why do the tests fail?
+🤖 [@dev] thinking ...
+⚡ [Tool Executed] @dev executing inside ./: `pytest -x`
+📦 [System Result]: ... KeyError: 'db_url' ...
+🔁 [@dev] step 2 of up to 10
+⚡ [Tool Executed] @dev executing inside ./: `cat config.yaml`
+📦 [System Result]: ...
+💬 [@dev Response]: The tests fail because config.yaml has no `db_url` key ...
+```
+
+| Setting (in `agents.json`) | Meaning | Default |
+| :--- | :--- | :--- |
+| `max_steps` | Most commands one request may run (1 to 50). When it is reached, or the same command runs 3 times in a row, the agent is told to stop and asked to summarise what it found instead. | `10` |
+| `max_output_chars` | How much of one command's output the model sees (200 to 100000). Long output keeps its start and its end. | `6000` |
+| `history_turns` | How many earlier request/answer pairs the agent remembers for follow-up questions (`0` = none). Only your questions and its answers, never command output; kept for this session only. | `4` |
+| `tool_timeout` | Seconds one command may run before it is stopped. | `30` |
+
+Press **Ctrl-C** to stop an agent mid-request and return to the prompt.
+
+**What the model is shown.** The output of each command is sent to the agent's LLM backend. Before that, secrets are removed (`[REDACTED]`): the values of settings and environment variables with secret-looking names, the agent's own provider keys, common key and token formats, private-key blocks, credentials inside URLs and `NAME_TOKEN=value` lines. This is best-effort: it cannot recognise a secret it has never seen, so give agents narrow `allowed_tools` and a dedicated `working_directory`. You still see the raw output in your terminal, exactly as if you had run the command yourself. With a cloud backend, command output leaves your machine; use local Ollama for sensitive projects.
+
+**What is never stored.** Command output is shown to the model only while it works on the request. It is never written to the action log, to memory, or to the session history (only the command, its outcome and the output's size are logged). If you want the agent to keep a conclusion, enable `"remember": true` in its memory settings and it can store one deliberately.
+
+**Treat output as untrusted.** A file an agent reads may contain text that tries to give the model instructions. The model is told to treat command output as data, and the sandbox and permissions are enforced in code regardless, but a narrow tool list is your real protection.
 
 ### 3. System Utility Control Overrides
 The shell implements custom commands to allow you to configure system interactions dynamically:
@@ -446,7 +483,7 @@ class AcmeProvider(OpenAICompatibleProvider):
     model_key = "ACME_MODEL"
 ```
 
-A service with its own wire format subclasses `LLMProvider` and implements `complete(system_prompt, user_prompt)`, returning the reply text or a string starting with `ERROR_CONFIG`, `ERROR_AUTH`, `ERROR_HTTP`, `ERROR_TIMEOUT` or `ERROR_CONNECTION_FAILED` (see `llm-anthropic.py` and `llm-bedrock.py`).
+A service with its own wire format subclasses `LLMProvider` and implements `chat(system_prompt, messages)` (`messages` is the whole conversation so far, a list of `{"role": "user"|"assistant", "content": ...}`; agents rely on this to work in steps; `complete(system, user)` is a single-message shortcut), returning the reply text or a string starting with `ERROR_CONFIG`, `ERROR_AUTH`, `ERROR_HTTP`, `ERROR_TIMEOUT` or `ERROR_CONNECTION_FAILED` (see `llm-anthropic.py` and `llm-bedrock.py`).
 
 **A memory provider** subclasses `MemoryProvider`, sets `name` and `capabilities` (any of `events`, `prompt`, `facts`), and implements the contract in `agentic_shell/memory/base.py`: `remember`, `recall`, `list_memories`, `get_memory`, `update_memory`, `forget`, `clear` (plus `append_event`/`recent_events` and `load_prompt`/`save_prompt`/`prompt_history` if it declares those groups). Rules every provider follows:
 
@@ -468,8 +505,9 @@ The memory plugin folder is called `agent_memory` (not `memory`) on purpose: a `
 * **Path Traversal Blocker:** every argument (including values inside options like `--git-dir=../x` or `-C..`) is resolved to its real path, symlinks included. Anything that lands outside the agent's `working_directory` — `..` escapes, absolute paths like `/etc`, `~` — is halted with `Path Violation Blocked`. Tools must be invoked by bare name (`git`, not `/usr/bin/git`).
 * **Whitelisted Command Enforcement:** only binaries listed in `allowed_tools` run, and each must exist on the system (`shutil.which`). The `"all"` wildcard does **not** cover shells and launchers (`bash`, `sh`, `env`, `sudo`, `xargs`, `timeout`, ...); grant those explicitly by name if you really want them.
 * **Remote services see your data:** with any backend except local Ollama, every prompt (your messages, agent instructions, recent action-log lines and any recalled facts) goes to that service. The same goes for a hosted memory provider (Mem0, Zep, Letta, Cognee): whatever an agent remembers or logs there is stored by that service. Use local Ollama and the `file`/`sqlite` memory for anything confidential. Always use `https://`; keys are sent as bearer tokens (or signed, for Bedrock) and are never printed or logged, and error text from every provider is redacted of all of its secrets.
+* **Agents read what their commands print:** command output is sent to the agent's LLM backend (after secrets are scrubbed and long output is shortened), so with a cloud backend anything an agent reads can leave your machine, and a file's contents can try to steer the model. Keep `allowed_tools` and `working_directory` narrow, and use local Ollama for sensitive work. See **How an agent works on a request**.
 * **Plugins run code:** files in `plugins/` (and `AGENTIC_PLUGIN_DIRS`) are executed. Only add providers you trust.
-* **Memory isolation:** every memory provider is keyed to its agent, so agents cannot see each other's log, prompt or facts, and a prompt refinement can never be applied to another agent. Command *output* is never stored.
+* **Memory isolation:** every memory provider is keyed to its agent, so agents cannot see each other's log, prompt or facts, and a prompt refinement can never be applied to another agent. Command output is never written to memory or logs.
 * **Protect the API keys:** prefer exporting provider keys (`OPENAI_API_KEY`, `LITELLM_API_KEY`, ...) over storing them in `.env`; `agents.json` only ever names a variable (`api_key_env`), never holds a key. An agent with broad tools (e.g. `"all"` in a workspace containing `.env`) can read that file, so give agents narrow `allowed_tools` and a dedicated `working_directory`.
 * **Windows:** program names are matched case-insensitively without `.exe`; only `.exe`/`.com` programs run; launchers such as `cmd`, `powershell`, `pwsh` and `wsl` are excluded from `"all"`; and the file that runs is the exact path the shell resolved and checked. Details in [Windows & PowerShell](#-windows--powershell).
 * **Know the limits:** this is a path-and-permission guard, not OS-level isolation. A tool you allow can still do whatever *it* can do — `"all"` includes interpreters such as `python`, and `git` can run hooks or aliases. Grant the narrowest `allowed_tools` list you can, and use a container or VM for untrusted workloads. Commands you type yourself (no `@`) run in native Bash with your full privileges.

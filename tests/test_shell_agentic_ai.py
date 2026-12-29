@@ -54,13 +54,13 @@ class TestInit:
             "OLLAMA_HOST": "my-host", "OLLAMA_PORT": "1234", "OLLAMA_MODEL": "mixtral",
         })
         agent = make_agent()
-        assert agent.llm.url == "http://my-host:1234/api/generate"
+        assert agent.llm.url == "http://my-host:1234/api/chat"
         assert agent.model == "mixtral"
 
     def test_ollama_url_falls_back_to_defaults_when_env_config_empty(self, make_agent):
         settings.ENV_CONFIG.clear()
         agent = make_agent()
-        assert agent.llm.url == "http://localhost:11434/api/generate"
+        assert agent.llm.url == "http://localhost:11434/api/chat"
         assert agent.model == "llama3"
 
     @requires_posix
@@ -220,7 +220,7 @@ class TestQueryOllama:
         agent = make_agent()
 
         def fake_urlopen(req, timeout=None):
-            return _FakeUrlopenResponse(b'{"response": "  hello there  "}')
+            return _FakeUrlopenResponse(b'{"message": {"content": "  hello there  "}}')
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
         result = agent.query_llm("system prompt", "user prompt")
@@ -264,15 +264,14 @@ class TestQueryOllama:
         def fake_urlopen(req, timeout=None):
             captured["data"] = req.data
             captured["url"] = req.full_url
-            return _FakeUrlopenResponse(b'{"response": "ok"}')
+            return _FakeUrlopenResponse(b'{"message": {"content": "ok"}}')
 
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
         agent.query_llm("sys-prompt", "user-prompt")
 
         import json as _json
         body = _json.loads(captured["data"].decode("utf-8"))
-        assert body["system"] == "sys-prompt"
-        assert body["prompt"] == "user-prompt"
+        assert body["messages"] == [{"role": "system", "content": "sys-prompt"}, {"role": "user", "content": "user-prompt"}]
         assert body["stream"] is False
         assert body["model"] == agent.model
         assert captured["url"] == agent.llm.url

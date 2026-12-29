@@ -6,7 +6,7 @@ ANTHROPIC_MAX_TOKENS (default 4096; the API requires a value), ANTHROPIC_TEMPERA
 """
 import json
 
-from agentic_shell.llm.base import OpenAICompatibleProvider
+from agentic_shell.llm.base import OpenAICompatibleProvider, as_messages
 
 
 class AnthropicProvider(OpenAICompatibleProvider):
@@ -29,9 +29,9 @@ class AnthropicProvider(OpenAICompatibleProvider):
         headers.update(self.extra_headers())
         return headers
 
-    def build_body(self, system_prompt, user_prompt):
+    def build_body(self, system_prompt, messages):
         body = {"model": self.model, "max_tokens": self.max_tokens, "system": system_prompt,
-                "messages": [{"role": "user", "content": user_prompt}]}
+                "messages": as_messages(messages)}
         if self.temperature is not None:
             body["temperature"] = self.temperature
         return body

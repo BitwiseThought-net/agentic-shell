@@ -31,10 +31,13 @@ def make_mem_agent(tmp_path, mem_dir):
 
 
 def _reply(agent, monkeypatch, text, capture=None):
+    """The fake model's reply. A list is played in order (the last item repeats), like a real multi-step run."""
+    script = list(text) if isinstance(text, (list, tuple)) else [text]
+
     def fake(system_prompt, prompt):
         if capture is not None:
             capture.append(system_prompt)
-        return text
+        return script.pop(0) if len(script) > 1 else script[0]
     monkeypatch.setattr(agent, "query_llm", fake)
 
 
@@ -112,7 +115,7 @@ class TestActionLog:
     @requires_posix
     def test_request_text_is_attached_and_cleared(self, make_mem_agent, mem_dir, monkeypatch):
         agent = make_mem_agent()
-        _reply(agent, monkeypatch, '{"execute": "echo hi"}')
+        _reply(agent, monkeypatch, ['{"execute": "echo hi"}', "said hi"])
         agent.activate("please say\nhi `now`")
         agent.execute_system_tool("echo later")  # outside an activation: no request text
         lines = (mem_dir / "agent_log" / "dev.md").read_text().splitlines()

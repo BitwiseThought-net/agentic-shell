@@ -36,8 +36,8 @@ class AzureOpenAIProvider(OpenAICompatibleProvider):
         deployment = urllib.parse.quote(self.model, safe="")
         return f"{self.base}/openai/deployments/{deployment}/chat/completions?api-version={self.api_version}"
 
-    def build_body(self, system_prompt, user_prompt):
-        body = super().build_body(system_prompt, user_prompt)
+    def build_body(self, system_prompt, messages):
+        body = super().build_body(system_prompt, messages)
         body.pop("model", None)  # the deployment is in the URL
         return body
 

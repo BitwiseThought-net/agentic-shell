@@ -22,6 +22,19 @@ CONNECT_TIMEOUT = 10.0
 PREFLIGHT_TIMEOUT = 15.0
 
 
+def flatten_messages(messages):
+    """A conversation as one prompt, for providers that can only take a single prompt."""
+    if len(messages) == 1:
+        return messages[0]["content"]
+    labels = {"user": "User", "assistant": "Assistant"}
+    return "\n\n".join(f"{labels.get(m['role'], m['role'])}: {m['content']}" for m in messages)
+
+
+def as_messages(value):
+    """Accepts a plain prompt string or a message list and returns a message list."""
+    return [{"role": "user", "content": value}] if isinstance(value, str) else list(value)
+
+
 class ProviderConfig:
     """Settings view handed to a provider: per-agent options first, then environment/.env."""
 
@@ -68,6 +81,8 @@ class LLMProvider(ABC):
     api_version = 1
 
     def __init__(self, config=None):
+        if not (type(self)._overrides_chat or type(self)._overrides_complete):
+            raise TypeError(f"{type(self).__name__} must implement chat() (or complete())")
         self.config = config or ProviderConfig()
         self.model = ""
         self.timeout = 120.0
@@ -76,9 +91,22 @@ class LLMProvider(ABC):
     def setup(self):
         """Reads settings into attributes. Called once from ``__init__``."""
 
-    @abstractmethod
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls._overrides_chat = cls.chat is not LLMProvider.chat
+        cls._overrides_complete = cls.complete is not LLMProvider.complete
+
     def complete(self, system_prompt, user_prompt):
-        """Returns the model's reply text, or an ``ERROR_*`` string."""
+        """Single-turn convenience: one user message. Returns the reply text, or an ``ERROR_*`` string."""
+        return self.chat(system_prompt, [{"role": "user", "content": user_prompt}])
+
+    def chat(self, system_prompt, messages):
+        """Multi-turn: ``messages`` is a list of {"role": "user"|"assistant", "content": str}, oldest first and
+        ending with a user message. Returns the reply text, or an ``ERROR_*`` string.
+
+        A provider implements ``chat`` (preferred). One that only implements ``complete`` still works: the
+        conversation is flattened into a single prompt."""
+        return self.complete(system_prompt, flatten_messages(messages))
 
     def secrets(self):
         """Secret values to redact from anything shown or logged."""
@@ -167,10 +195,10 @@ class OpenAICompatibleProvider(LLMProvider):
     def chat_url(self):
         return self.base + self.chat_path
 
-    def build_body(self, system_prompt, user_prompt):
+    def build_body(self, system_prompt, messages):
         body = {
             "model": self.model,
-            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            "messages": [{"role": "system", "content": system_prompt}] + as_messages(messages),
             self.max_tokens_param: self.max_tokens,
         }
         if self.temperature is not None:
@@ -198,12 +226,12 @@ class OpenAICompatibleProvider(LLMProvider):
                 f"{error_text(body_text, self.secrets())}{hint}")
 
     # The request ------------------------------------------------------------------------------
-    def complete(self, system_prompt, user_prompt):
+    def chat(self, system_prompt, messages):
         problem = self.config_problem()
         if problem:
             return problem
         url = self.chat_url()
-        body = self.build_body(system_prompt, user_prompt)
+        body = self.build_body(system_prompt, messages)
         try:
             status, text = http_request("POST", url, self.signed_headers("POST", url, body), body,
                                         CONNECT_TIMEOUT, self.timeout)
@@ -279,7 +307,7 @@ class UnavailableProvider(LLMProvider):
         self.reason = reason
         super().__init__(config)
 
-    def complete(self, system_prompt, user_prompt):
+    def chat(self, system_prompt, messages):
         return f"ERROR_CONFIG: {self.reason}"
 
     def status_lines(self, check=True):
