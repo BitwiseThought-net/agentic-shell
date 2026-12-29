@@ -192,10 +192,6 @@ __marimo__/
 # Docker secrets
 .env.docker
 
-# Misc files
-job_description.txt
-generated/*Job Fit Analysis.*
-
 # Local clone OUTPUT_REPO
 # Separate nested Git repository, excluded from this repository's history.
 .output-repo/
@@ -206,7 +202,3 @@ generated/*Job Fit Analysis.*
 
 # Editor temporary files
 *.swp
-
-# Working notes for LLM coding sessions
-# See memory/README.md
-memory/
