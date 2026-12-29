@@ -15,6 +15,15 @@ from . import platform_support as ps
 
 DEFAULT_TOOL_TIMEOUT = 30.0  # seconds one agent command may run; per agent: "tool_timeout"
 
+# Switches of Windows' own System32 tools, which would otherwise be read as paths ("/F" -> C:\F).
+# Deliberately an allowlist: elsewhere "/x" can be a real path. Switches that recurse through links
+# or read a file or folder list (findstr /S /F /G /D) are left out.
+WINDOWS_TOOL_SWITCHES = {
+    "tree": frozenset("fa"),
+    "find": frozenset("vcni"),
+    "findstr": frozenset("belrixvnmop"),
+}
+
 
 def validate_tool_timeout(value):
     """Seconds, > 0 and <= 86400; anything else (None, text, nan, inf, 0, negative) means the default."""
@@ -54,6 +63,20 @@ class ToolRunner:
                 return (f"❌ Permission Denied: '{name}' sits in the workspace or current directory, "
                         f"which Windows searches first; @{self.name} may only run programs installed on PATH.")
         return None
+
+    def _is_windows_switch(self, program, arg):
+        """True only for a listed switch of the matching tool in System32."""
+        system_root = os.environ.get("SystemRoot")
+        if not system_root:
+            return False
+        system32 = os.path.normcase(os.path.abspath(os.path.join(system_root, "System32")))
+        if os.path.normcase(os.path.dirname(os.path.abspath(program))) != system32:
+            return False
+        name = ps.canonical_binary(os.path.basename(program))
+        lowered = arg.lower()
+        if name == "findstr" and lowered.startswith("/c:"):
+            return True  # a literal search string, not a path
+        return len(lowered) == 2 and lowered[0] == "/" and lowered[1] in WINDOWS_TOOL_SWITCHES.get(name, ())
 
     def _argument_violates_sandbox(self, arg):
         """Checks one argv element, including values embedded in options (--opt=VAL, -oVAL)."""
@@ -109,7 +132,8 @@ class ToolRunner:
                     f"(no chaining, pipes, redirection or substitution).", "operator_blocked")
 
         # 3. Strict Workspace Isolation: every argument must resolve inside the sandbox.
-        if any(self._argument_violates_sandbox(arg) for arg in argv[1:]):
+        if any(self._argument_violates_sandbox(arg) for arg in argv[1:]
+               if not (ps.IS_WINDOWS and self._is_windows_switch(resolved, arg))):
             return f"❌ Path Violation Blocked: @{self.name} attempted an operation outside its sandbox path.", "path_blocked"
 
         print(f"⚡ [\033[1;33mTool Executed\033[0m] @{self.name} executing inside {self.raw_workspace}: `{command_string}`")

@@ -6,6 +6,7 @@
 
 The agent owns no storage and no HTTP code itself, so swapping a provider never touches this file.
 """
+import platform
 import datetime
 import json
 import os
@@ -297,6 +298,10 @@ class AgenticAI:
             prompt += REMEMBER_NOTICE
         if self.tools:
             prompt += LOOP_NOTICE.format(max_steps=self.max_steps)
+            # Detected on the machine running the commands, not the one hosting the model.
+            prompt += (f"\n\nCommands run on {platform.system()}, directly and without a shell. "
+                       "Shell built-ins, aliases, cmdlets, pipes and redirection do not work; "
+                       "run only real programs found on PATH.")
         if self.recall_limit and query:
             facts = self.memory.recall(query, self.recall_limit)
             if facts:
