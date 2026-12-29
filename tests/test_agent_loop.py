@@ -172,7 +172,7 @@ class TestSecretsNeverReachTheModel:
         agent = make()
         model = use_model(agent, monkeypatch, [EXEC("cat .env"), "I saw the config."])
         use_runner(agent, monkeypatch, [("DB_PASSWORD=hunter2hunter2\nnote: tok-1234567890abcdef\n"
-                                        "url=https://admin:s3cr3t@db.test/x\nkey sk-abcdefghijklmnopqrstuvwx\nregion=eu\n", "ok")])
+                                        "url=https://admin:s3cr3t@db.test/x\nkey sk-abcdefghijklmnopqrstuvwx\nregion=eu\n", "ok")]) # trufflehog:ignore
         agent.activate("show me the config")
         sent = fed_back(model, 1)
         for secret in ("hunter2hunter2", "tok-1234567890abcdef", "s3cr3t", "sk-abcdefghijklmnopqrstuvwx"):

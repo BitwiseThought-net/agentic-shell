@@ -57,7 +57,7 @@ class TestShapes:
         assert redact("Authorization: Bearer abcdefghijklmnopqrstuvwxyz.123") == f"Authorization: Bearer {PLACEHOLDER}"
 
     def test_credentials_inside_urls(self):
-        assert redact("clone https://user:p4ss@git.test/repo.git") == f"clone https://{PLACEHOLDER}@git.test/repo.git"
+        assert redact("clone https://user:p4ss@git.test/repo.git") == f"clone https://{PLACEHOLDER}@git.test/repo.git" # trufflehog:ignore
         assert redact("https://git.test/repo.git") == "https://git.test/repo.git"      # no credentials: untouched
 
     def test_private_key_blocks_across_lines(self):
