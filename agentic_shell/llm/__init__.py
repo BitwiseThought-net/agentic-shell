@@ -10,7 +10,7 @@ about any specific provider.
 from ..plugins import PluginRegistry
 from ..settings import setting
 from .base import (CONNECT_TIMEOUT, ERROR_PREFIXES, LLMProvider, OpenAICompatibleProvider, ProviderConfig,
-                   UnavailableProvider)
+                   UnavailableProvider, as_messages, flatten_messages)
 
 registry = PluginRegistry("llm", LLMProvider)
 

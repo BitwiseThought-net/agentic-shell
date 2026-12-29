@@ -351,10 +351,20 @@ class TestOllama:
 
     def test_request_shape_and_reply(self, server):
         self._cfg(server)
-        server.reply(200, {"response": "  from ollama  "})
+        server.reply(200, {"message": {"role": "assistant", "content": "  from ollama  "}})
         assert make().complete("sys", "usr") == "from ollama"
         req = server.requests[0]
-        assert req["path"] == "/api/generate" and req["body"] == {"model": "llama3", "prompt": "usr", "system": "sys", "stream": False}
+        assert req["path"] == "/api/chat" and req["body"] == {
+            "model": "llama3", "stream": False,
+            "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]}
+
+    def test_a_whole_conversation_is_sent_not_just_the_last_message(self, server):
+        self._cfg(server)
+        server.reply(200, {"message": {"content": "done"}})
+        history = [{"role": "user", "content": "task"}, {"role": "assistant", "content": '{"execute": "ls"}'},
+                   {"role": "user", "content": "Result of `ls`: a.txt"}]
+        assert make().chat("sys", history) == "done"
+        assert server.requests[0]["body"]["messages"] == [{"role": "system", "content": "sys"}] + history
 
     def test_per_agent_model_and_timeout_options(self):
         p = make({"provider": "ollama", "model": "qwen", "timeout": 7})

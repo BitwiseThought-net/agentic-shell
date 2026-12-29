@@ -29,10 +29,13 @@ def make(tmp_path):
 
 
 def say(agent, monkeypatch, reply, prompts=None):
+    """The fake model's reply. A list is played in order (the last item repeats), like a real multi-step run."""
+    script = list(reply) if isinstance(reply, (list, tuple)) else [reply]
+
     def fake(system_prompt, user_prompt):
         if prompts is not None:
             prompts.append(system_prompt)
-        return reply
+        return script.pop(0) if len(script) > 1 else script[0]
     monkeypatch.setattr(agent, "query_llm", fake)
 
 
@@ -298,7 +301,7 @@ class TestRememberAndRecall:
     @requires_posix
     def test_all_directives_in_one_reply(self, make, monkeypatch, capsys):
         agent = make(memory=self.SPEC, self_update_prompt=True)
-        say(agent, monkeypatch, '{"update_prompt": "be brief", "remember": "fact one", "execute": "echo both"}')
+        say(agent, monkeypatch, ['{"update_prompt": "be brief", "remember": "fact one", "execute": "echo both"}', "finished"])
         agent.activate("go")
         out = capsys.readouterr().out
         assert agent.refinements == "be brief" and [r.text for r in agent.memory.list_memories()] == ["fact one"] and "both" in out

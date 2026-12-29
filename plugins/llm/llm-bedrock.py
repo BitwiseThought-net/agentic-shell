@@ -14,7 +14,7 @@ import hmac
 import json
 import urllib.parse
 
-from agentic_shell.llm.base import OpenAICompatibleProvider
+from agentic_shell.llm.base import OpenAICompatibleProvider, as_messages
 
 
 def _sign(key, message):
@@ -113,8 +113,8 @@ class BedrockProvider(OpenAICompatibleProvider):
         return sigv4_headers(method, url, self.region, "bedrock", self.access_key, self.secret_key,
                              self.session_token, json.dumps(body).encode("utf-8"))
 
-    def build_body(self, system_prompt, user_prompt):
-        body = {"messages": [{"role": "user", "content": [{"text": user_prompt}]}],
+    def build_body(self, system_prompt, messages):
+        body = {"messages": [{"role": m["role"], "content": [{"text": m["content"]}]} for m in as_messages(messages)],
                 "system": [{"text": system_prompt}],
                 "inferenceConfig": {"maxTokens": self.max_tokens}}
         if self.temperature is not None:

@@ -56,6 +56,8 @@ def display_help(active_agents=None):
             print(f"  {CLR_CMD}@{name:<15}{CLR_RESET} - Role: {CLR_TEXT}{agent.role}{CLR_RESET}")
             print(f"                     Allowed Tools: {CLR_ARG}{agent.tools}{CLR_RESET}")
             print(f"                     Example: {CLR_MUTED}@{name} check status of my work{CLR_RESET}")
+        print(f"  {CLR_TEXT}Agents work in steps: they run a command, read its output and carry on until they can{CLR_RESET}")
+        print(f"  {CLR_TEXT}answer (limits: max_steps / max_output_chars in agents.json). {CLR_CMD}Ctrl-C{CLR_TEXT} stops one mid-request.{CLR_RESET}")
     else:
         print(f"  {CLR_MUTED}(No active agents running. Load via agents.json configuration){CLR_RESET}")
 

@@ -1,4 +1,5 @@
-"""Local Ollama (native /api/generate). The default backend: nothing leaves your machine.
+"""Local Ollama (native /api/chat, so an agent can work in multiple steps). The default backend: nothing
+leaves your machine.
 
 Settings (.env only, on purpose: the real OLLAMA_HOST variable is the Ollama *server's* bind address
 and must not change how this client connects):
@@ -10,7 +11,7 @@ import json
 import urllib.error
 import urllib.request
 
-from agentic_shell.llm.base import CONNECT_TIMEOUT, LLMProvider
+from agentic_shell.llm.base import CONNECT_TIMEOUT, LLMProvider, as_messages
 from agentic_shell.netutil import hostname_of, http_request, reserved_documentation_host, reserved_host_message
 from agentic_shell.settings import number
 
@@ -29,19 +30,20 @@ class OllamaProvider(LLMProvider):
         self.port = str(cfg.get("OLLAMA_PORT", "11434")).strip() or "11434"
         self.model = str(cfg.get("OLLAMA_MODEL", "llama3", option="model")).strip()
         self.timeout = number(cfg.get("OLLAMA_TIMEOUT", "", option="timeout"), DEFAULT_TIMEOUT)
-        self.url = f"http://{self.host}:{self.port}/api/generate"
+        self.url = f"http://{self.host}:{self.port}/api/chat"
 
-    def complete(self, system_prompt, user_prompt):
+    def chat(self, system_prompt, messages):
         host = hostname_of(self.url)
         if reserved_documentation_host(host):
             return f"ERROR_CONFIG: OLLAMA_HOST is invalid: {reserved_host_message(host)}."
-        payload = {"model": self.model, "prompt": user_prompt, "system": system_prompt, "stream": False}
+        payload = {"model": self.model, "messages": [{"role": "system", "content": system_prompt}] + as_messages(messages),
+                   "stream": False}
         try:
             data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(self.url, data=data, headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
                 res_body = json.loads(response.read().decode("utf-8"))
-                return res_body.get("response", "").strip()
+                return str((res_body.get("message") or {}).get("content", "")).strip()
         except TimeoutError:
             return f"ERROR_TIMEOUT: Ollama at {self.url} did not answer within {self.timeout:g}s."
         except urllib.error.URLError as e:
